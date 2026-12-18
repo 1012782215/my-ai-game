@@ -1,10 +1,10 @@
-# 界隙
+# my-ai-game
 
 一页黑白的走路游戏。开局写一段话，说明你要去的地方。地名、人名和东西的名字会跟着这段话走。没有这段话也能进，进去的是一片还能走路的地方。
 
 ## 玩家
 
-直接玩：打开拿到的开箱目录，双击「启动界隙.bat」。浏览器会自己打开。第一次打开会在那个文件夹里生成存档 `data\game.sqlite`。关掉黑色窗口，游戏就退出。那个文件夹里的「怎么玩.txt」是给玩家的短说明。
+直接玩：打开拿到的开箱目录，双击「启动my-ai-game.bat」。浏览器会自己打开。第一次打开会在那个文件夹里生成存档 `data\game.sqlite`。关掉黑色窗口，游戏就退出。那个文件夹里的「怎么玩.txt」是给玩家的短说明。
 
 走路用 W A S D。正在打字时，这些键只打字。走到人面前可以说话。格子上的符号可以点「图例」看。
 
@@ -42,7 +42,7 @@ npm run dev
 - `www`：译好的页面
 - `server`：算世界的程序，含 `schema.sql`，不含测试
 - `runtime\node.exe`：一份能单独跑的 Node，不带 npm，也不带 `node_modules`
-- `start.mjs`、`启动界隙.bat`、`怎么玩.txt`、`config.example.json`
+- `start.mjs`、`启动my-ai-game.bat`、`怎么玩.txt`、`config.example.json`
 
 `start.mjs` 启动时把工作目录定在开箱版根目录，所以存档和设置落在它旁边。它只听 `127.0.0.1:17373`，避免和源码调试的 `5173` 抢。浏览器由它自己打开。设了环境变量 `VERGE_NO_OPEN=1` 时不弹浏览器，那是自己检查用的。
 
@@ -61,6 +61,6 @@ npx vite build --outDir "<开箱目录>/www" --emptyOutDir
 1. 把 `server` 拷进开箱版，`*.test.ts` 不要带，`schema.sql` 要在。
 2. 只拷 `config.example.json`。不要拷 `config.json`，里面可能有密钥。不要拷 `data\game.sqlite`。
 3. 把本机的 `node.exe` 拷到开箱版的 `runtime\node.exe`。要 Node 24 这一档：自带 `node:sqlite`，并且能直接跑 `.ts`。这次打包用的是 v24.15.0。服务端只用 Node 自带的功能，所以不用把依赖装进开箱版。
-4. `启动界隙.bat` 先切到自己所在的文件夹，再执行 `runtime\node.exe --experimental-strip-types start.mjs`。
+4. `启动my-ai-game.bat` 先切到自己所在的文件夹，再执行 `runtime\node.exe --experimental-strip-types start.mjs`。
 
 试开一次，确认页面停在写开局那段话的画面，并且 `data\game.sqlite` 会自己出现。若这次只是检查、开箱版里还没有人的正式档，检查完把刚生成的 `data` 和 `config.json` 删掉，留下给玩家的是空的一份。

@@ -100,12 +100,12 @@ async function load(): Promise<void> {
 function render(): void {
   if (!app || !view) return;
   if (view.screen === "error") {
-    app.innerHTML = `<div id="column"><h1>界隙</h1><p>${esc(view.error || "存档打不开")}</p></div>`;
+    app.innerHTML = `<div id="column"><h1>my-ai-game</h1><p>${esc(view.error || "存档打不开")}</p></div>`;
     return;
   }
   if (view.screen === "title") {
     app.innerHTML = `<div id="column">
-      <h1>界隙</h1>
+      <h1>my-ai-game</h1>
       <p>写一段话，说明你要去的地方。</p>
       <textarea id="pitch"></textarea>
       <div><button id="enter" type="button">进入</button></div>
@@ -125,7 +125,7 @@ function render(): void {
   }
   const saved = view.saved ? " 已记下" : "";
   app.innerHTML = `<div id="column">
-    <h1>界隙</h1>
+    <h1>my-ai-game</h1>
     <div id="status">体力 ${meter(view.hp, view.maxHp)} ${view.hp}/${view.maxHp}${view.maxMp > 0 ? `　蓝 ${meter(view.mp, view.maxMp)} ${view.mp}/${view.maxMp}` : ""}　钱 ${view.gold}　步 ${view.steps}${saved}<br>${esc(view.world)} · ${esc(view.region)}${view.combat ? `<br>${esc(view.combat.name)} 体力 ${meter(view.combat.hp, view.combat.max)} ${view.combat.hp}/${view.combat.max}${view.combat.maxMp > 0 ? `　蓝 ${meter(view.combat.mp, view.combat.maxMp)} ${view.combat.mp}/${view.combat.maxMp}` : ""}` : ""}</div>
     ${view.lean ? `<div id="lean">${esc(view.lean)}</div>` : ""}
     <div id="log">${view.log.map((line) => `<div>${esc(line)}</div>`).join("") || "<div>……</div>"}</div>
