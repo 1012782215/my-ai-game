@@ -1,0 +1,321 @@
+import { databaseError, databaseFile } from "./db.ts";
+import { all, get } from "./db.ts";
+import { readConfig } from "./config.ts";
+import { parseGrid } from "./mapgen.ts";
+import { effectiveMaxMp, hasItem, player, priceOf, recentLog, worldScaled, wornSkill, type Player } from "./util.ts";
+
+export type Cell = { ch: string; kind: string; note: string };
+export type Action = { id: string; label: string };
+export type View = {
+  screen: "title" | "play" | "error";
+  error: string;
+  world: string;
+  region: string;
+  hp: number;
+  maxHp: number;
+  mp: number;
+  maxMp: number;
+  lean: string;
+  gold: number;
+  steps: number;
+  saved: boolean;
+  log: string[];
+  map: Cell[][];
+  atlas: Array<{ x: number; y: number; ch: string; name: string; sighting: string; here: boolean; seen: boolean }>;
+  bag: Array<{ id: string; name: string; kind: string; qty: number; worn: boolean; slot: string; durability: number; affixName: string }>;
+  worn: { hand: string; body: string; wear: string };
+  canWear: boolean;
+  quests: Array<{ id: string; line: string; status: string }>;
+  talk: { name: string; shop: Array<{ id: string; name: string; price: number }>; memories: Array<{ id: string; text: string }> } | null;
+  combat: { name: string; hp: number; max: number; mp: number; maxMp: number } | null;
+  actions: Action[];
+  settings: { baseUrl: string; model: string; hasKey: boolean; saveFile: string };
+};
+
+type Quest = {
+  id: string;
+  giver_id: string;
+  template: string;
+  target_ref: string;
+  target_name: string;
+  count_need: number;
+  count_have: number;
+  status: string;
+  phrase: string;
+  allow_betray: number;
+};
+
+export function buildView(): View {
+  const settings = settingsOf();
+  const empty = blank(settings);
+  if (databaseError()) return { ...empty, screen: "error", error: databaseError() };
+  const who = player();
+  if (!who?.world_id) return empty;
+  const region = get<{ id: string; name: string; x: number; y: number; biome: string; tiles: string; mask: string; local_w: number; local_h: number }>(
+    "SELECT id, name, x, y, biome, tiles, mask, local_w, local_h FROM regions WHERE world_id = ? AND x = ? AND y = ?",
+    who.world_id,
+    who.rx,
+    who.ry,
+  );
+  const world = get<{ name: string; width: number; height: number }>(
+    "SELECT name, width, height FROM worlds WHERE id = ?",
+    who.world_id,
+  );
+  if (!region || !world) return empty;
+  const focus = who.focus_id;
+  const scaled = worldScaled(who.world_id);
+  const quests = all<Quest>("SELECT * FROM quests");
+  const talk = who.mode === "talk" && focus ? talkOf(focus, scaled) : null;
+  const combat = who.mode === "combat" && focus ? combatOf(focus) : null;
+  const rows = all<{ id: string; name: string; kind: string; qty: number; durability: number; affix_name: string }>(
+    "SELECT items.id AS id, items.name AS name, items.kind AS kind, inventory.qty AS qty, items.durability AS durability, items.affix_name AS affix_name FROM inventory JOIN items ON items.id = inventory.item_id",
+  );
+  return {
+    screen: "play",
+    error: "",
+    world: world.name,
+    region: region.name,
+    hp: who.hp,
+    maxHp: who.max_hp,
+    mp: who.mode === "combat" && scaled ? who.mp : 0,
+    maxMp: who.mode === "combat" && scaled ? effectiveMaxMp(who) : 0,
+    lean: who.open_skill,
+    gold: who.gold,
+    steps: who.steps,
+    saved: who.steps > 0 && who.steps % 5 === 0,
+    log: recentLog(),
+    map: drawMap(who.world_id, region, world, who.x, who.y, who.steps, quests),
+    atlas: drawAtlas(who.world_id, who.rx, who.ry),
+    bag: rows.map((item) => ({
+      ...item,
+      worn: item.id === who.worn_weapon || item.id === who.worn_armor || item.id === who.worn_trinket,
+      slot: item.kind === "weapon" ? "hand" : item.kind === "armor" ? "body" : item.kind === "trinket" ? "wear" : "",
+      durability: item.durability,
+      affixName: item.affix_name,
+    })),
+    worn: {
+      hand: gearName(who.worn_weapon),
+      body: gearName(who.worn_armor),
+      wear: gearName(who.worn_trinket),
+    },
+    canWear: scaled && who.mode !== "combat",
+    quests: quests
+      .filter((quest) => quest.status !== "failed")
+      .map((quest) => ({ id: quest.id, status: quest.status, line: questLine(quest) })),
+    talk,
+    combat,
+    actions: actionsOf(who, scaled, focus, talk, combat, quests),
+    settings,
+  };
+}
+
+function blank(settings: View["settings"]): View {
+  return {
+    screen: "title",
+    error: "",
+    world: "",
+    region: "",
+    hp: 0,
+    maxHp: 0,
+    mp: 0,
+    maxMp: 0,
+    lean: "",
+    gold: 0,
+    steps: 0,
+    saved: false,
+    log: recentLog(),
+    map: [],
+    atlas: [],
+    bag: [],
+    worn: { hand: "", body: "", wear: "" },
+    canWear: false,
+    quests: [],
+    talk: null,
+    combat: null,
+    actions: [],
+    settings,
+  };
+}
+
+function settingsOf(): View["settings"] {
+  const config = readConfig();
+  return { baseUrl: config.llm.baseUrl, model: config.llm.model, hasKey: Boolean(config.llm.apiKey), saveFile: databaseFile() };
+}
+
+function drawMap(
+  worldId: string,
+  region: { id: string; x: number; y: number; tiles: string; mask: string; local_w: number; local_h: number },
+  world: { width: number; height: number },
+  px: number,
+  py: number,
+  steps: number,
+  quests: Quest[],
+): Cell[][] {
+  const tiles = parseGrid(region.tiles);
+  const mask = region.mask ? parseGrid(region.mask) : [];
+  const npcs = all<{ id: string; x: number; y: number; shop: number }>("SELECT id, x, y, shop FROM npcs WHERE region_id = ?", region.id);
+  const props = all<{ x: number; y: number; is_loot: number; loot_taken: number }>(
+    "SELECT x, y, is_loot, loot_taken FROM props WHERE region_id = ?",
+    region.id,
+  );
+  const mobs = all<{ x: number; y: number; hp: number; boss: number; dead_until_step: number | null }>(
+    "SELECT x, y, hp, boss, dead_until_step FROM monsters WHERE region_id = ?",
+    region.id,
+  );
+  return tiles.map((row, y) =>
+    [...row].map((tile, x) => {
+      const known = mask[y]?.[x] === "1" || (x === px && y === py);
+      if (!known) return { ch: "·", kind: "fog", note: "" };
+      if (x === px && y === py) return { ch: "*", kind: "you", note: "" };
+      const npc = npcs.find((row) => row.x === x && row.y === y);
+      if (npc) {
+        const quest = quests.some((item) => (item.status === "offered" || item.status === "active") && (item.giver_id === npc.id || item.target_ref.includes(npc.id)));
+        if (quest) return { ch: "?", kind: "quest", note: "" };
+        if (npc.shop) return { ch: "&", kind: "shop", note: "" };
+        return { ch: "i", kind: "npc", note: "" };
+      }
+      const prop = props.find((row) => row.x === x && row.y === y && !(row.is_loot && row.loot_taken));
+      if (prop) return { ch: "%", kind: "prop", note: "" };
+      const mob = mobs.find((row) => row.x === x && row.y === y && row.hp > 0 && (row.dead_until_step == null || row.dead_until_step > steps));
+      if (mob) return { ch: mob.boss ? "!" : "w", kind: mob.boss ? "boss" : "mob", note: "" };
+      const exit = edgeGlyph(region.x, region.y, x, y, tiles[0]?.length ?? 0, tiles.length, world.width, world.height);
+      if (exit && tile !== "+") return { ch: exit, kind: "exit", note: beyond(worldId, exit) };
+      return { ch: tile, kind: tile === "+" ? "block" : "floor", note: "" };
+    }),
+  );
+}
+
+function edgeGlyph(rx: number, ry: number, x: number, y: number, w: number, h: number, worldW: number, worldH: number): string {
+  if (rx === 0 && x === 0) return "<";
+  if (rx === worldW - 1 && x === w - 1) return ">";
+  if (ry === 0 && y === 0) return "^";
+  if (ry === worldH - 1 && y === h - 1) return "v";
+  return "";
+}
+
+function beyond(worldId: string, glyph: string): string {
+  const edge = glyph === "<" ? "W" : glyph === ">" ? "E" : glyph === "^" ? "N" : "S";
+  const seam = get<{ a_world: string; a_edge: string; b_world: string; b_edge: string }>(
+    "SELECT a_world, a_edge, b_world, b_edge FROM seams WHERE (a_world = ? AND a_edge = ?) OR (b_world = ? AND b_edge = ?)",
+    worldId,
+    edge,
+    worldId,
+    edge,
+  );
+  if (!seam) return "再往外会到一处新地方。";
+  const otherId = seam.a_world === worldId && seam.a_edge === edge ? seam.b_world : seam.a_world;
+  const other = get<{ name: string; sighting: string }>("SELECT name, sighting FROM worlds WHERE id = ?", otherId);
+  if (!other?.name) return "再往外会到一处新地方。";
+  return other.sighting ? `${other.name}。${other.sighting}` : other.name;
+}
+
+function drawAtlas(worldId: string, rx: number, ry: number): View["atlas"] {
+  return all<{ x: number; y: number; biome: string; name: string; sighting: string }>(
+    "SELECT x, y, biome, name, sighting FROM regions WHERE world_id = ? ORDER BY y, x",
+    worldId,
+  ).map((cell) => ({
+    x: cell.x,
+    y: cell.y,
+    ch: cell.biome === "town" ? "0" : cell.biome === "village" ? '"' : "~",
+    name: cell.name,
+    sighting: cell.sighting,
+    here: cell.x === rx && cell.y === ry,
+    seen: Boolean(cell.sighting) || (cell.x === rx && cell.y === ry),
+  }));
+}
+
+function gearName(itemId: string): string {
+  if (!itemId || !hasItem(itemId)) return "";
+  const row = get<{ name: string; affix_name: string }>("SELECT name, affix_name FROM items WHERE id = ?", itemId);
+  if (!row?.name) return "";
+  return row.affix_name ? `${row.name}（${row.affix_name}）` : row.name;
+}
+
+function talkOf(id: string, scaled: boolean): View["talk"] {
+  const npc = get<{ name: string; shop: number; stock: string }>("SELECT name, shop, stock FROM npcs WHERE id = ?", id);
+  if (!npc) return null;
+  let shop: Array<{ id: string; name: string; price: number }> = [];
+  if (npc.shop) {
+    try {
+      const rows = JSON.parse(npc.stock) as Array<{ id?: string; name?: string; kind?: string; price?: number }>;
+      shop = rows
+        .filter((row) => row.id && row.name && row.kind && row.kind !== "key")
+        .map((row) => ({
+          id: row.id ?? "",
+          name: row.name ?? "",
+          price: row.price && row.price > 0 ? row.price : priceOf(row.kind ?? "", scaled),
+        }));
+    } catch {
+      shop = [];
+    }
+  }
+  const memories = all<{ id: string; text: string }>(
+    "SELECT id, text FROM npc_memories WHERE npc_id = ? ORDER BY step DESC LIMIT 12",
+    id,
+  );
+  return { name: npc.name, shop, memories };
+}
+
+export function snapshot(): unknown {
+  return {
+    player: player(),
+    worlds: all("SELECT id, name, width, height, sighting FROM worlds"),
+    regions: all("SELECT world_id, x, y, biome, name, sighting, generated FROM regions"),
+    quests: all("SELECT status, template, phrase, target_name FROM quests"),
+    seams: all("SELECT a_world, a_edge, b_world, b_edge FROM seams"),
+  };
+}
+
+function combatOf(id: string): View["combat"] {
+  const mob = get<{ name: string; hp: number; max_hp: number; mp: number; max_mp: number }>(
+    "SELECT name, hp, max_hp, mp, max_mp FROM monsters WHERE id = ?",
+    id,
+  );
+  return mob ? { name: mob.name, hp: mob.hp, max: mob.max_hp, mp: mob.mp, maxMp: mob.max_mp } : null;
+}
+
+function actionsOf(who: Player, scaled: boolean, focus: string | null, talk: View["talk"], combat: View["combat"], quests: Quest[]): Action[] {
+  const actions: Action[] = [];
+  if (who.mode === "combat" && combat) {
+    actions.push({ id: "attack", label: "打" });
+    if (scaled && who.skill_a_name) actions.push({ id: "skill:a", label: who.skill_a_name });
+    if (scaled && who.skill_b_name) actions.push({ id: "skill:b", label: who.skill_b_name });
+    const extra = scaled ? wornSkill(who) : undefined;
+    if (extra) actions.push({ id: "skill:x", label: extra.name });
+    if (scaled && who.charge_name) actions.push({ id: "charge", label: who.charge_name });
+    if (hasFood()) actions.push({ id: "food", label: "吃东西" });
+    actions.push({ id: "flee", label: "退开" });
+    return actions;
+  }
+  if (who.mode === "talk" && focus) {
+    for (const item of talk?.shop ?? []) actions.push({ id: `buy:${item.id}`, label: `买${item.name}（${item.price}）` });
+    for (const quest of quests) {
+      if (quest.status === "offered" && quest.giver_id === focus) actions.push({ id: `accept:${quest.id}`, label: "答应" });
+      if (quest.allow_betray && (quest.status === "offered" || quest.status === "active") && quest.giver_id === focus) {
+        actions.push({ id: `betray:${quest.id}`, label: "翻脸" });
+      }
+      if (quest.status === "active" && ready(quest, focus)) actions.push({ id: `turnin:${quest.id}`, label: "交差" });
+    }
+    if (who.hp < who.max_hp && hasFood()) actions.push({ id: "food", label: "吃东西" });
+  }
+  return actions;
+}
+
+function ready(quest: Quest, focus: string): boolean {
+  if (quest.template === "deliver") {
+    const [itemId, receiver] = quest.target_ref.split("|");
+    return focus === receiver && Boolean(itemId) && hasItem(itemId);
+  }
+  return focus === quest.giver_id && quest.count_have >= quest.count_need;
+}
+
+function questLine(quest: Quest): string {
+  const state = quest.status === "offered" ? "未答应" : quest.status === "active" ? "进行中" : "已完成";
+  return `${state} ${quest.phrase || quest.target_name}`;
+}
+
+function hasFood(): boolean {
+  return Boolean(
+    get("SELECT items.id FROM inventory JOIN items ON items.id = inventory.item_id WHERE items.kind = 'food' AND inventory.qty > 0 LIMIT 1"),
+  );
+}

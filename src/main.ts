@@ -1,0 +1,347 @@
+// 页面只负责画。格子、对话、战斗和存档都由服务器算好再送来。
+type Cell = { ch: string; kind: string; note: string };
+type Action = { id: string; label: string };
+type View = {
+  screen: "title" | "play" | "error";
+  error: string;
+  world: string;
+  region: string;
+  hp: number;
+  maxHp: number;
+  mp: number;
+  maxMp: number;
+  lean: string;
+  gold: number;
+  steps: number;
+  saved: boolean;
+  log: string[];
+  map: Cell[][];
+  atlas: Array<{ x: number; y: number; ch: string; name: string; sighting: string; here: boolean; seen: boolean }>;
+  bag: Array<{ id: string; name: string; kind: string; qty: number; worn: boolean; slot: string; durability: number; affixName: string }>;
+  worn: { hand: string; body: string; wear: string };
+  canWear: boolean;
+  quests: Array<{ id: string; line: string; status: string }>;
+  talk: { name: string; shop: Array<{ id: string; name: string; price: number }>; memories: Array<{ id: string; text: string }> } | null;
+  combat: { name: string; hp: number; max: number; mp: number; maxMp: number } | null;
+  actions: Action[];
+  settings: { baseUrl: string; model: string; hasKey: boolean; saveFile: string };
+};
+
+const app = document.querySelector("#app");
+let view: View | null = null;
+let tab = "地图";
+let busy = false;
+let pending: string | null = null;
+let atlasLine = "";
+let note = "";
+let models: string[] = [];
+
+const legend = [
+  ["*", "你"],
+  ["-", "城里的路"],
+  ['"', "村里的路"],
+  ["~", "野地"],
+  ["+", "过不去"],
+  ["i", "可以说话的人"],
+  ["&", "能买卖的人"],
+  ["?", "有事拜托你的人"],
+  ["%", "可以看的东西，或掉在地上的东西"],
+  ["w", "会挡路的东西"],
+  ["!", "这一带最难对付的"],
+  ["<", "世界西边，走出去会到另一处"],
+  [">", "世界东边"],
+  ["^", "世界北边"],
+  ["v", "世界南边"],
+  ["·", "还没看见"],
+];
+
+window.addEventListener("keydown", (event) => {
+  const tag = (event.target as HTMLElement | null)?.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+  const dir: Record<string, string> = { w: "n", a: "w", s: "s", d: "e" };
+  const next = dir[event.key.toLowerCase()];
+  if (!next || view?.screen !== "play") return;
+  event.preventDefault();
+  void go(next);
+});
+
+async function go(dir: string): Promise<void> {
+  if (busy) {
+    pending = dir;
+    return;
+  }
+  busy = true;
+  try {
+    view = await post("/api/move", { dir });
+    render();
+  } finally {
+    busy = false;
+    const next = pending;
+    pending = null;
+    if (next) void go(next);
+  }
+}
+
+async function post(url: string, body: unknown): Promise<View> {
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return (await response.json()) as View;
+}
+
+async function load(): Promise<void> {
+  const response = await fetch("/api/state");
+  view = (await response.json()) as View;
+  render();
+}
+
+function render(): void {
+  if (!app || !view) return;
+  if (view.screen === "error") {
+    app.innerHTML = `<div id="column"><h1>界隙</h1><p>${esc(view.error || "存档打不开")}</p></div>`;
+    return;
+  }
+  if (view.screen === "title") {
+    app.innerHTML = `<div id="column">
+      <h1>界隙</h1>
+      <p>写一段话，说明你要去的地方。</p>
+      <textarea id="pitch"></textarea>
+      <div><button id="enter" type="button">进入</button></div>
+      <p id="hint">${esc(note)}</p>
+    </div>`;
+    document.querySelector("#enter")?.addEventListener("click", () => {
+      const pitch = (document.querySelector("#pitch") as HTMLTextAreaElement | null)?.value ?? "";
+      note = "正在生成这片地方…";
+      render();
+      void post("/api/start", { pitch }).then((next) => {
+        note = "";
+        view = next;
+        render();
+      });
+    });
+    return;
+  }
+  const saved = view.saved ? " 已记下" : "";
+  app.innerHTML = `<div id="column">
+    <h1>界隙</h1>
+    <div id="status">体力 ${meter(view.hp, view.maxHp)} ${view.hp}/${view.maxHp}${view.maxMp > 0 ? `　蓝 ${meter(view.mp, view.maxMp)} ${view.mp}/${view.maxMp}` : ""}　钱 ${view.gold}　步 ${view.steps}${saved}<br>${esc(view.world)} · ${esc(view.region)}${view.combat ? `<br>${esc(view.combat.name)} 体力 ${meter(view.combat.hp, view.combat.max)} ${view.combat.hp}/${view.combat.max}${view.combat.maxMp > 0 ? `　蓝 ${meter(view.combat.mp, view.combat.maxMp)} ${view.combat.mp}/${view.combat.maxMp}` : ""}` : ""}</div>
+    ${view.lean ? `<div id="lean">${esc(view.lean)}</div>` : ""}
+    <div id="log">${view.log.map((line) => `<div>${esc(line)}</div>`).join("") || "<div>……</div>"}</div>
+    <div id="map">${drawMap(view.map)}</div>
+    <div id="tabs">${["地图", "舆图", "行囊", "任务", "图例", "设置"].map((name) => `<button type="button" data-tab="${name}">${name}</button>`).join("")}</div>
+    <div id="panel">${panel()}</div>
+    <div id="actions">${view.actions.map((action) => `<button type="button" data-act="${esc(action.id)}">${esc(action.label)}</button>`).join("")}</div>
+    ${view.talk ? `<form id="say"><input id="line" autocomplete="off" placeholder="对${esc(view.talk.name)}说"><button type="submit">说</button></form>${memories(view.talk)}` : ""}
+  </div>`;
+  const log = document.querySelector("#log");
+  if (log) log.scrollTop = log.scrollHeight;
+  document.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const name = button.dataset.tab ?? "地图";
+      tab = tab === "图例" && name === "图例" ? "地图" : name;
+      render();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-act]").forEach((button) => {
+    button.addEventListener("click", () => {
+      void post("/api/act", { action: button.dataset.act }).then((next) => {
+        view = next;
+        render();
+      });
+    });
+  });
+  document.querySelector("#say")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const input = document.querySelector("#line") as HTMLInputElement | null;
+    const text = input?.value ?? "";
+    void post("/api/talk", { text }).then((next) => {
+      view = next;
+      render();
+    });
+  });
+  bindPanel();
+}
+
+function meter(current: number, max: number): string {
+  const width = max > 0 ? Math.max(0, Math.min(100, Math.round((current / max) * 100))) : 0;
+  return `<span class="meter"><i style="width:${width}%"></i></span>`;
+}
+
+function drawMap(rows: Cell[][]): string {
+  return rows
+    .map((row) => row.map((cell) => `<span class="${esc(cell.kind)}" title="${esc(cell.note)}">${esc(cell.ch)}</span>`).join(""))
+    .join("<br>");
+}
+
+function memories(talk: NonNullable<View["talk"]>): string {
+  if (!talk.memories.length) return "";
+  const rows = talk.memories
+    .map((row) => `<div class="row">${esc(row.text)} <button type="button" data-act="forget:${esc(row.id)}">忘掉这句</button></div>`)
+    .join("");
+  return `<details><summary>他记住的</summary>${rows}</details>`;
+}
+
+function panel(): string {
+  if (!view) return "";
+  if (tab === "舆图") {
+    const width = Math.max(0, ...view.atlas.map((cell) => cell.x)) + 1;
+    const height = Math.max(0, ...view.atlas.map((cell) => cell.y)) + 1;
+    const grid: string[] = [];
+    for (let y = 0; y < height; y += 1) {
+      let line = "";
+      for (let x = 0; x < width; x += 1) {
+        const cell = view.atlas.find((item) => item.x === x && item.y === y);
+        if (!cell) {
+          line += " ";
+          continue;
+        }
+        const cls = cell.here ? "here" : cell.seen ? "" : "unseen";
+        line += `<span class="${cls}" data-x="${cell.x}" data-y="${cell.y}">${esc(cell.ch)}</span>`;
+      }
+      grid.push(line);
+    }
+    return `<div id="atlas">${grid.join("<br>")}</div><div id="atlas-line">${esc(atlasLine || "点一格，看名字和见闻。")}</div>`;
+  }
+  if (tab === "行囊") {
+    if (!view) return "";
+    const page = view;
+    const worn = `<div class="row">手上：${esc(page.worn.hand || "空")}　身上：${esc(page.worn.body || "空")}　佩着：${esc(page.worn.wear || "空")}</div>`;
+    const rows = page.bag.map((item) => {
+      const sell = item.kind === "key" || item.kind === "thing" ? "" : ` <button type="button" data-sell="${esc(item.id)}">卖</button>`;
+      const wear = page.canWear && item.slot
+        ? item.worn
+          ? ` <button type="button" data-unwear="${esc(item.slot)}">卸下</button>`
+          : ` <button type="button" data-wear="${esc(item.id)}">换上</button>`
+        : "";
+      const affix = item.affixName ? `（${item.affixName}）` : "";
+      const left = item.durability > 0 ? ` 耐久${item.durability}` : "";
+      return `<div class="row">${esc(item.name)}${esc(affix)} × ${item.qty}${left}${item.worn ? "（带着）" : ""}${wear}${sell}</div>`;
+    });
+    return worn + (rows.join("") || "<div>空的。</div>");
+  }
+  if (tab === "任务") {
+    return view.quests.map((quest) => `<div class="row">${esc(quest.line)}</div>`).join("") || "<div>还没有人拜托你。</div>";
+  }
+  if (tab === "图例") {
+    return legend.map(([ch, name]) => `<div class="row">${esc(ch)}　${esc(name)}</div>`).join("") + "<div class=\"row\">走路用 W A S D。输入文字时，这些键只打字。</div>";
+  }
+  if (tab === "设置") {
+    const options = models.map((model) => `<option ${model === view?.settings.model ? "selected" : ""}>${esc(model)}</option>`).join("");
+    return `<div class="row">接口地址 <input id="base" value="${esc(view.settings.baseUrl)}"></div>
+      <div class="row">密钥 <input id="key" type="password" placeholder="${view.settings.hasKey ? "已保存，留空则不改" : "还没有"}"></div>
+      <div class="row">模型 <select id="models"><option value="">手写</option>${options}</select> <input id="model" value="${esc(view.settings.model)}"></div>
+      <button type="button" id="save-set">保存</button>
+      <button type="button" id="load-models">读取模型</button>
+      <button type="button" id="try-model">试一下</button>
+      <button type="button" id="clear-key">清除密钥</button>
+      <div class="row"><textarea id="again" placeholder="另开一局：再写一段话"></textarea></div>
+      <button type="button" id="again-go">另开一局</button>
+      <button type="button" id="export-save">导出一份给人看</button>
+      <div class="row">存档文件：${esc(view.settings.saveFile)}</div>
+      <div class="row">删档：先关掉正在跑的服务，删掉上面这个文件，再启动，然后刷新网页。</div>
+      <div class="row">导出：先关服务，把上面这个文件复制到别处。上面那个按钮只是给人读的记录，不是存档。</div>
+      <div class="row">导入：先关服务，用备份覆盖上面这个文件，再启动并刷新。</div>
+      <p id="hint">${esc(note)}</p>`;
+  }
+  return "<div>W 上，A 左，S 下，D 右。走到人面前可以说话。</div>";
+}
+
+function bindPanel(): void {
+  document.querySelectorAll<HTMLElement>("#atlas span").forEach((cell) => {
+    const show = () => {
+      const x = Number(cell.dataset.x);
+      const y = Number(cell.dataset.y);
+      const found = view?.atlas.find((item) => item.x === x && item.y === y);
+      atlasLine = found ? `${found.name}　${found.here && !found.sighting ? "你正在这里" : found.sighting || "还没去过"}` : "";
+      const line = document.querySelector("#atlas-line");
+      if (line) line.textContent = atlasLine;
+    };
+    cell.addEventListener("click", show);
+    cell.addEventListener("mouseenter", show);
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-wear]").forEach((button) => {
+    button.addEventListener("click", () => {
+      void post("/api/act", { action: `wear:${button.dataset.wear}` }).then((next) => {
+        view = next;
+        render();
+      });
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-unwear]").forEach((button) => {
+    button.addEventListener("click", () => {
+      void post("/api/act", { action: `unwear:${button.dataset.unwear}` }).then((next) => {
+        view = next;
+        render();
+      });
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-sell]").forEach((button) => {
+    button.addEventListener("click", () => {
+      void post("/api/act", { action: `sell:${button.dataset.sell}` }).then((next) => {
+        view = next;
+        render();
+      });
+    });
+  });
+  document.querySelector("#save-set")?.addEventListener("click", () => void saveSettings(false));
+  document.querySelector("#clear-key")?.addEventListener("click", () => void saveSettings(true));
+  document.querySelector("#load-models")?.addEventListener("click", async () => {
+    const response = await fetch("/api/models");
+    const data = (await response.json()) as { models?: string[]; error?: string };
+    models = data.models ?? [];
+    note = data.error || (models.length ? `读到 ${models.length} 个模型` : "没有模型");
+    render();
+  });
+  document.querySelector("#try-model")?.addEventListener("click", async () => {
+    const response = await fetch("/api/llm/test", { method: "POST" });
+    const data = (await response.json()) as { ok?: boolean; text?: string; error?: string };
+    note = data.ok ? `试过了：${data.text ?? ""}` : data.error || "没连上";
+    render();
+  });
+  document.querySelector("#export-save")?.addEventListener("click", () => void downloadSave());
+  document.querySelector("#again-go")?.addEventListener("click", () => {
+    const pitch = (document.querySelector("#again") as HTMLTextAreaElement | null)?.value ?? "";
+    note = "正在生成另一处…";
+    render();
+    void post("/api/start", { pitch }).then((next) => {
+      note = "";
+      view = next;
+      render();
+    });
+  });
+  document.querySelector("#models")?.addEventListener("change", (event) => {
+    const value = (event.target as HTMLSelectElement).value;
+    const input = document.querySelector("#model") as HTMLInputElement | null;
+    if (input && value) input.value = value;
+  });
+}
+
+async function downloadSave(): Promise<void> {
+  const response = await fetch("/api/export");
+  const body = await response.text();
+  const file = new Blob([body], { type: "application/json" });
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(file);
+  link.download = "verge.json";
+  link.click();
+  URL.revokeObjectURL(link.href);
+}
+
+async function saveSettings(clearKey: boolean): Promise<void> {
+  view = await post("/api/settings", {
+    baseUrl: (document.querySelector("#base") as HTMLInputElement | null)?.value ?? "",
+    apiKey: (document.querySelector("#key") as HTMLInputElement | null)?.value ?? "",
+    model: (document.querySelector("#model") as HTMLInputElement | null)?.value ?? "",
+    clearKey,
+  });
+  note = clearKey ? "密钥已清掉" : "已保存";
+  render();
+}
+
+function esc(value: string): string {
+  return value.replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch] ?? ch);
+}
+
+void load();
