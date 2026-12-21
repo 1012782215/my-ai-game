@@ -21,7 +21,7 @@ export type View = {
   saved: boolean;
   log: string[];
   map: Cell[][];
-  atlas: Array<{ x: number; y: number; ch: string; name: string; sighting: string; here: boolean; seen: boolean }>;
+  atlas: Array<{ x: number; y: number; ch: string; name: string; sighting: string; here: boolean; seen: boolean; generated: boolean }>;
   bag: Array<{ id: string; name: string; kind: string; qty: number; worn: boolean; slot: string; durability: number; affixName: string }>;
   worn: { hand: string; body: string; wear: string };
   canWear: boolean;
@@ -79,7 +79,7 @@ export function buildView(): View {
     maxHp: who.max_hp,
     mp: who.mode === "combat" && scaled ? who.mp : 0,
     maxMp: who.mode === "combat" && scaled ? effectiveMaxMp(who) : 0,
-    lean: who.open_skill,
+    lean: "",
     gold: who.gold,
     steps: who.steps,
     saved: who.steps > 0 && who.steps % 5 === 0,
@@ -154,8 +154,19 @@ function drawMap(
   const tiles = parseGrid(region.tiles);
   const mask = region.mask ? parseGrid(region.mask) : [];
   const npcs = all<{ id: string; x: number; y: number; shop: number }>("SELECT id, x, y, shop FROM npcs WHERE region_id = ?", region.id);
-  const props = all<{ x: number; y: number; is_loot: number; loot_taken: number }>(
-    "SELECT x, y, is_loot, loot_taken FROM props WHERE region_id = ?",
+  const props = all<{
+    x: number;
+    y: number;
+    fact: string;
+    layer: string;
+    key_item_id: string | null;
+    item_id: string | null;
+    heals: number;
+    is_loot: number;
+    loot_taken: number;
+    loot_item_id: string | null;
+  }>(
+    "SELECT x, y, fact, layer, key_item_id, item_id, heals, is_loot, loot_taken, loot_item_id FROM props WHERE region_id = ?",
     region.id,
   );
   const mobs = all<{ x: number; y: number; hp: number; boss: number; dead_until_step: number | null }>(
@@ -168,16 +179,11 @@ function drawMap(
       if (!known) return { ch: "·", kind: "fog", note: "" };
       if (x === px && y === py) return { ch: "*", kind: "you", note: "" };
       const npc = npcs.find((row) => row.x === x && row.y === y);
-      if (npc) {
-        const quest = quests.some((item) => (item.status === "offered" || item.status === "active") && (item.giver_id === npc.id || item.target_ref.includes(npc.id)));
-        if (quest) return { ch: "?", kind: "quest", note: "" };
-        if (npc.shop) return { ch: "&", kind: "shop", note: "" };
-        return { ch: "i", kind: "npc", note: "" };
-      }
-      const prop = props.find((row) => row.x === x && row.y === y && !(row.is_loot && row.loot_taken));
+      if (npc) return npcGlyph(npc, quests);
+      const prop = props.find((row) => row.x === x && row.y === y && propShown(row));
       if (prop) return { ch: "%", kind: "prop", note: "" };
       const mob = mobs.find((row) => row.x === x && row.y === y && row.hp > 0 && (row.dead_until_step == null || row.dead_until_step > steps));
-      if (mob) return { ch: mob.boss ? "!" : "w", kind: mob.boss ? "boss" : "mob", note: "" };
+      if (mob) return { ch: mob.boss ? "W" : "w", kind: mob.boss ? "boss" : "mob", note: "" };
       const exit = edgeGlyph(region.x, region.y, x, y, tiles[0]?.length ?? 0, tiles.length, world.width, world.height);
       if (exit && tile !== "+") return { ch: exit, kind: "exit", note: beyond(worldId, exit) };
       return { ch: tile, kind: tile === "+" ? "block" : "floor", note: "" };
@@ -209,9 +215,39 @@ function beyond(worldId: string, glyph: string): string {
   return other.sighting ? `${other.name}。${other.sighting}` : other.name;
 }
 
+function npcGlyph(npc: { id: string; shop: number }, quests: Quest[]): Cell {
+  const turn = quests.some((quest) => quest.status === "active" && ready(quest, npc.id));
+  const offer = quests.some((quest) => quest.status === "offered" && quest.giver_id === npc.id);
+  const underway = quests.some((quest) => quest.status === "active" && quest.giver_id === npc.id && quest.count_have < quest.count_need);
+  if (turn) return { ch: "?", kind: "quest", note: "" };
+  if (offer) return { ch: "!", kind: "quest", note: "" };
+  if (underway) return { ch: "i", kind: "quest", note: "" };
+  if (npc.shop) return { ch: "$", kind: "shop", note: "" };
+  return { ch: "p", kind: "npc", note: "" };
+}
+
+function propShown(prop: {
+  fact: string;
+  layer: string;
+  key_item_id: string | null;
+  item_id: string | null;
+  heals: number;
+  is_loot: number;
+  loot_taken: number;
+  loot_item_id: string | null;
+}): boolean {
+  if (prop.is_loot && prop.loot_taken) return false;
+  if (prop.heals) return true;
+  if (prop.is_loot && prop.loot_item_id) return true;
+  if (prop.layer === "locked" || prop.key_item_id) return true;
+  if (prop.item_id) return true;
+  const fact = (prop.fact || "").trim();
+  return Boolean(fact && fact !== "没什么特别的。" && fact !== "没什么特别的");
+}
+
 function drawAtlas(worldId: string, rx: number, ry: number): View["atlas"] {
-  return all<{ x: number; y: number; biome: string; name: string; sighting: string }>(
-    "SELECT x, y, biome, name, sighting FROM regions WHERE world_id = ? ORDER BY y, x",
+  return all<{ x: number; y: number; biome: string; name: string; sighting: string; generated: number }>(
+    "SELECT x, y, biome, name, sighting, generated FROM regions WHERE world_id = ? ORDER BY y, x",
     worldId,
   ).map((cell) => ({
     x: cell.x,
@@ -221,6 +257,7 @@ function drawAtlas(worldId: string, rx: number, ry: number): View["atlas"] {
     sighting: cell.sighting,
     here: cell.x === rx && cell.y === ry,
     seen: Boolean(cell.sighting) || (cell.x === rx && cell.y === ry),
+    generated: cell.generated === 1,
   }));
 }
 
@@ -249,11 +286,7 @@ function talkOf(id: string, scaled: boolean): View["talk"] {
       shop = [];
     }
   }
-  const memories = all<{ id: string; text: string }>(
-    "SELECT id, text FROM npc_memories WHERE npc_id = ? ORDER BY step DESC LIMIT 12",
-    id,
-  );
-  return { name: npc.name, shop, memories };
+  return { name: npc.name, shop, memories: [] };
 }
 
 export function snapshot(): unknown {
@@ -290,11 +323,15 @@ function actionsOf(who: Player, scaled: boolean, focus: string | null, talk: Vie
   if (who.mode === "talk" && focus) {
     for (const item of talk?.shop ?? []) actions.push({ id: `buy:${item.id}`, label: `买${item.name}（${item.price}）` });
     for (const quest of quests) {
-      if (quest.status === "offered" && quest.giver_id === focus) actions.push({ id: `accept:${quest.id}`, label: "答应" });
+      if (quest.status === "offered" && quest.giver_id === focus) {
+        actions.push({ id: `accept:${quest.id}`, label: quest.phrase || "答应" });
+      }
       if (quest.allow_betray && (quest.status === "offered" || quest.status === "active") && quest.giver_id === focus) {
         actions.push({ id: `betray:${quest.id}`, label: "翻脸" });
       }
-      if (quest.status === "active" && ready(quest, focus)) actions.push({ id: `turnin:${quest.id}`, label: "交差" });
+      if (quest.status === "active" && ready(quest, focus)) {
+        actions.push({ id: `turnin:${quest.id}`, label: `交差：${quest.phrase || quest.target_name}` });
+      }
     }
     if (who.hp < who.max_hp && hasFood()) actions.push({ id: "food", label: "吃东西" });
   }

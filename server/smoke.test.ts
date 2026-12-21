@@ -29,7 +29,15 @@ test("an offline world can be entered and walked", async () => {
   assert.ok(who?.world_id);
   const names = all<{ name: string }>("SELECT name FROM regions WHERE world_id = ?", who?.world_id).map((row) => row.name);
   assert.ok(names.length > 0);
-  assert.ok(names.every((name) => name.length > 0));
+  const here = get<{ name: string; generated: number }>(
+    "SELECT name, generated FROM regions WHERE world_id = ? AND x = ? AND y = ?",
+    who?.world_id,
+    who?.rx,
+    who?.ry,
+  );
+  assert.ok(here?.name);
+  assert.equal(here?.generated, 1);
+  assert.ok(names.some((name) => name.length === 0));
   const homes = all<{ biome: string; boss_home: number }>(
     "SELECT biome, boss_home FROM regions WHERE world_id = ? AND boss_home = 1",
     who?.world_id,

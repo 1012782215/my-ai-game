@@ -33,30 +33,63 @@ export function layBiomes(
     Array.from({ length: width }, () => "wild" as Biome),
   );
   const towns = clamp(Math.round((width * height) / 40), 1, 4);
-  const centers: Array<[number, number]> = [];
   for (let i = 0; i < towns; i++) {
-    const x = clamp(Math.floor(rng() * width), 1, width - 2);
-    const y = clamp(Math.floor(rng() * height), 1, height - 2);
-    centers.push([x, y]);
-    for (let dy = -1; dy <= 1; dy++) {
-      for (let dx = -1; dx <= 1; dx++) {
-        const nx = x + dx;
-        const ny = y + dy;
-        if (nx >= 0 && ny >= 0 && nx < width && ny < height && Math.abs(dx) + Math.abs(dy) <= 1) {
-          grid[ny][nx] = "town";
-        }
-      }
+    let placed = false;
+    for (let attempt = 0; attempt < 48 && !placed; attempt++) {
+      const x = Math.floor(rng() * width);
+      const y = Math.floor(rng() * height);
+      const cells = townShape(x, y, width, height, attempt < 32);
+      if (!townsApart(grid, cells)) continue;
+      for (const [nx, ny] of cells) grid[ny][nx] = "town";
+      placed = true;
+    }
+    if (!placed) {
+      const x = Math.floor(rng() * width);
+      const y = Math.floor(rng() * height);
+      if (grid[y][x] !== "town") grid[y][x] = "town";
     }
   }
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
       if (grid[y][x] !== "wild") continue;
-      const near = neighbors4(x, y, width, height).some(([nx, ny]) => grid[ny][nx] === "town");
-      if (near && rng() < 0.72) grid[y][x] = "village";
+      const dist = nearestTown(grid, x, y);
+      if (dist === 1 && rng() < 0.92) grid[y][x] = "village";
+      else if (dist === 2 && rng() < 0.62) grid[y][x] = "village";
     }
   }
   if (!grid.some((row) => row.includes("town"))) grid[Math.floor(height / 2)][Math.floor(width / 2)] = "town";
   return grid;
+}
+
+function townShape(x: number, y: number, width: number, height: number, plus: boolean): Array<[number, number]> {
+  const cells: Array<[number, number]> = [[x, y]];
+  if (!plus) return cells;
+  for (const [nx, ny] of neighbors4(x, y, width, height)) cells.push([nx, ny]);
+  return cells;
+}
+
+function townsApart(grid: Biome[][], cells: Array<[number, number]>): boolean {
+  for (const [x, y] of cells) {
+    if (grid[y]?.[x] === "town") return false;
+    for (let ty = 0; ty < grid.length; ty++) {
+      for (let tx = 0; tx < grid[ty].length; tx++) {
+        if (grid[ty][tx] !== "town") continue;
+        if (Math.abs(tx - x) + Math.abs(ty - y) < 3) return false;
+      }
+    }
+  }
+  return true;
+}
+
+function nearestTown(grid: Biome[][], x: number, y: number): number {
+  let best = 99;
+  for (let ty = 0; ty < grid.length; ty++) {
+    for (let tx = 0; tx < grid[ty].length; tx++) {
+      if (grid[ty][tx] !== "town") continue;
+      best = Math.min(best, Math.abs(tx - x) + Math.abs(ty - y));
+    }
+  }
+  return best;
 }
 
 export function neighbors4(x: number, y: number, w: number, h: number): Array<[number, number]> {

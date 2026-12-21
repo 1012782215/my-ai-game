@@ -86,7 +86,10 @@ CREATE TABLE IF NOT EXISTS npcs (
   shop integer NOT NULL DEFAULT 0,
   stock text NOT NULL DEFAULT '[]',
   stock_hold integer NOT NULL DEFAULT 0,
-  relations text NOT NULL DEFAULT '[]'
+  relations text NOT NULL DEFAULT '[]',
+  sex text NOT NULL DEFAULT '',
+  age text NOT NULL DEFAULT '',
+  look text NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS npc_memories (

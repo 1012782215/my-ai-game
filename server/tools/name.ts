@@ -20,22 +20,31 @@ const STOP = new Set("的一是有在了和与或个也就都而把被这那你�
 
 export async function nameBatch(ctx: NameContext, slots: NameSlot[]): Promise<string[]> {
   if (!slots.length) return [];
-  const used = new Set((ctx.avoid ?? []).map((name) => name.trim()).filter(Boolean));
-  let got = await ask(ctx, slots, false);
-  if (got.filter(Boolean).length !== slots.length) {
-    const again = await ask(ctx, slots, true);
-    got = slots.map((_, index) => got[index] || again[index] || "");
-  }
-  return slots.map((slot, index) => {
-    const given = got[index];
-    if (given && !used.has(given)) {
-      used.add(given);
-      return given;
+  const started = Date.now();
+  try {
+    const used = new Set((ctx.avoid ?? []).map((name) => name.trim()).filter(Boolean));
+    let got = await ask(ctx, slots, false);
+    if (got.filter(Boolean).length !== slots.length) {
+      const again = await ask(ctx, slots, true);
+      got = slots.map((_, index) => got[index] || again[index] || "");
     }
-    const made = fillName(ctx, slot, index, used);
-    used.add(made);
-    return made;
-  });
+    const names = slots.map((slot, index) => {
+      const given = got[index];
+      if (given && !used.has(given)) {
+        used.add(given);
+        return given;
+      }
+      const made = fillName(ctx, slot, index, used);
+      used.add(made);
+      return made;
+    });
+    console.log(`[gen] 起名 ${slots[0]?.kind ?? ""}×${slots.length} ${Date.now() - started}ms`);
+    return names;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.log(`[gen] 起名 ${slots[0]?.kind ?? ""}×${slots.length} 失败 ${Date.now() - started}ms ${message.slice(0, 120)}`);
+    throw error;
+  }
 }
 
 export async function nameGaps(ctx: NameContext, slots: NameSlot[], prefer: string[]): Promise<string[]> {

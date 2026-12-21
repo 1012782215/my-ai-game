@@ -27,6 +27,9 @@ export function initDatabase(): boolean {
     const sql = fs.readFileSync(path.join(process.cwd(), "server", "schema.sql"), "utf8");
     db.exec(sql);
     ensureColumn("npcs", "relations", "ALTER TABLE npcs ADD COLUMN relations text NOT NULL DEFAULT '[]'");
+    ensureColumn("npcs", "sex", "ALTER TABLE npcs ADD COLUMN sex text NOT NULL DEFAULT ''");
+    ensureColumn("npcs", "age", "ALTER TABLE npcs ADD COLUMN age text NOT NULL DEFAULT ''");
+    ensureColumn("npcs", "look", "ALTER TABLE npcs ADD COLUMN look text NOT NULL DEFAULT ''");
     ensureColumn("npcs", "stock_hold", "ALTER TABLE npcs ADD COLUMN stock_hold integer NOT NULL DEFAULT 0");
     ensureColumn("items", "note", "ALTER TABLE items ADD COLUMN note text NOT NULL DEFAULT ''");
     ensureColumn("items", "relations", "ALTER TABLE items ADD COLUMN relations text NOT NULL DEFAULT '[]'");

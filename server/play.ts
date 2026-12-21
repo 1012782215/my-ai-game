@@ -17,6 +17,7 @@ import {
 } from "./mapgen.ts";
 import { CHARGE_GAIN, damageFactor, effectCost, hitChance, isEffect, type Effect } from "./moves.ts";
 import { addItem, counts, effectiveMaxMp, gearOf, hasItem, journal, nid, player, priceOf, quotePrice, shelfFloor, takeItem, text, worldScaled, wornSkill, type Player } from "./util.ts";
+import { closeJob, openJob } from "./progress.ts";
 
 type Edge = "N" | "S" | "E" | "W";
 type Region = {
@@ -46,6 +47,9 @@ type Npc = {
   stock: string;
   stock_hold: number;
   relations: string;
+  sex: string;
+  age: string;
+  look: string;
   x: number;
   y: number;
 };
@@ -118,9 +122,14 @@ const STEP: Record<string, [number, number, Edge]> = {
 
 export async function startGame(pitch: string): Promise<void> {
   const who = player();
-  const id = await createWorld(pitch.trim() || "一片还能走路的地方");
-  await placePlayer(id, who);
-  await arrived();
+  openJob();
+  try {
+    const id = await createWorld(pitch.trim() || "一片还能走路的地方");
+    await placePlayer(id, who);
+    await arrived();
+  } finally {
+    closeJob();
+  }
 }
 
 // 走路只认四向。走出小地图换区域，走出世界边缘才开新世界或沿旧缝回去。
@@ -148,14 +157,6 @@ export async function move(dir: string): Promise<void> {
     journal("走不过去。", who.steps);
     return;
   }
-  const npc = npcAt(region.id, nx, ny);
-  if (npc) {
-    run("UPDATE player SET mode = 'talk', focus_id = ? WHERE id = 1", npc.id);
-    journal(npc.public_line ? `${npc.name}：${npc.public_line}` : `${npc.name}看着你。`, who.steps);
-    return;
-  }
-  const prop = propAt(region.id, nx, ny);
-  if (prop && (await touchProp(prop, who))) return;
   const mob = monsterAt(region.id, nx, ny, who.steps);
   if (mob) {
     if (worldScaled(who.world_id)) {
@@ -171,6 +172,18 @@ export async function move(dir: string): Promise<void> {
   }
   run("UPDATE player SET x = ?, y = ?, steps = steps + 1, mode = 'explore', focus_id = NULL WHERE id = 1", nx, ny);
   reveal();
+  const stepped = player();
+  if (!stepped) return;
+  const npc = npcAt(region.id, nx, ny);
+  if (npc) {
+    run("UPDATE player SET mode = 'talk', focus_id = ? WHERE id = 1", npc.id);
+    journal(greeting(npc), stepped.steps);
+    const seen = seenLine(npc);
+    if (seen) journal(seen, stepped.steps);
+    return;
+  }
+  const prop = propAt(region.id, nx, ny);
+  if (prop && propUseful(prop)) await touchProp(prop, stepped);
 }
 
 // 对话由代码先把身份、经历和已知的事拼好，模型只写这一句回答。
@@ -247,6 +260,8 @@ async function leave(edge: Edge): Promise<void> {
 }
 
 async function cross(edge: Edge, who: Player, world: World, region: Region): Promise<void> {
+  openJob();
+  try {
   const seam = get<{ a_world: string; a_edge: string; b_world: string; b_edge: string }>(
     "SELECT a_world, a_edge, b_world, b_edge FROM seams WHERE (a_world = ? AND a_edge = ?) OR (b_world = ? AND b_edge = ?)",
     world.id,
@@ -275,6 +290,9 @@ async function cross(edge: Edge, who: Player, world: World, region: Region): Pro
   journal(`你走出了${world.name}。`, who.steps);
   await land(destId, rx, ry, landEdge, edge === "E" || edge === "W" ? who.y : who.x, region.local_w, region.local_h);
   await mark("cross");
+  } finally {
+    closeJob();
+  }
 }
 
 async function land(worldId: string, rx: number, ry: number, edge: Edge, along: number, fromW: number, fromH: number): Promise<void> {
@@ -336,9 +354,39 @@ async function touchProp(prop: Prop, who: Player): Promise<boolean> {
     await mark("look");
     return true;
   }
-  run("UPDATE player SET x = ?, y = ?, steps = steps + 1, mode = 'explore', focus_id = NULL WHERE id = 1", prop.x, prop.y);
-  reveal();
   return true;
+}
+
+function greeting(npc: Npc): string {
+  if (cold(npc.id)) return `${npc.name}：你还来做什么。`;
+  return `${npc.name}：你好，我是${npc.name}，有什么需要我帮忙的吗？`;
+}
+
+function seenLine(npc: Npc): string {
+  const sex = npc.sex === "女" ? "女人" : npc.sex === "男" ? "男人" : "";
+  const who = `${npc.age || ""}${sex}`;
+  if (npc.look && who) return `你看见一个${who}，${npc.look}`;
+  if (npc.look) return `你看见${npc.look}`;
+  if (who) return `你看见一个${who}。`;
+  return "";
+}
+
+function cold(npcId: string): boolean {
+  const angry = get<{ id: string }>(
+    "SELECT id FROM npc_rules WHERE npc_id = ? AND applied = 1 AND effect = 'angry' LIMIT 1",
+    npcId,
+  );
+  const feud = get<{ id: string }>("SELECT id FROM deeds WHERE kind = 'enemy_of' AND ref = ? LIMIT 1", npcId);
+  return Boolean(angry || feud);
+}
+
+function propUseful(prop: Prop): boolean {
+  if (prop.heals) return true;
+  if (prop.is_loot && !prop.loot_taken && prop.loot_item_id) return true;
+  if (prop.layer === "locked" || prop.key_item_id) return true;
+  if (prop.item_id) return true;
+  const fact = prop.fact.trim();
+  return Boolean(fact && fact !== "没什么特别的。" && fact !== "没什么特别的");
 }
 
 function takeLootHere(): void {
@@ -895,7 +943,7 @@ function acceptQuest(id: string): void {
   void mark("quest");
 }
 
-function turnIn(id: string): void {
+async function turnIn(id: string): Promise<void> {
   const who = player();
   const quest = get<Quest>("SELECT * FROM quests WHERE id = ?", id);
   if (!who || !quest || quest.status !== "active") return;
@@ -918,7 +966,20 @@ function turnIn(id: string): void {
     reward?.name ? `事情办完了，你拿到${quest.reward_gold}钱，还有${reward.name}。` : `事情办完了，你拿到${quest.reward_gold}钱。`,
     who.steps,
   );
+  const npc = who.focus_id ? get<Npc>("SELECT * FROM npcs WHERE id = ?", who.focus_id) : undefined;
+  const said = npc ? await doneLine(npc, quest) : "事情办完了。";
+  if (npc) journal(`${npc.name}：${said}`, who.steps);
   void mark("quest");
+}
+
+async function doneLine(npc: Npc, quest: Quest): Promise<string> {
+  const data = await completeJson(
+    "用这个人的口气说一句，这件事办完了。不要再给东西，不要再派新任务。只返回 JSON：{\"say\":\"\"}。",
+    `${npc.name}，${npc.role}。口气：${npc.voice}。这件事：${quest.phrase}`,
+  );
+  const say = data && typeof data === "object" ? text((data as { say?: unknown }).say, "") : "";
+  if (!say || /给你|获得|新任务|任务完成/.test(say)) return "事情办完了。";
+  return say.slice(0, 80);
 }
 
 function forget(id: string): void {
@@ -983,8 +1044,10 @@ async function askNpc(npc: Npc, who: Player, line: string): Promise<{ say: strin
     npc.id,
   );
   const skill = who.open_skill ? `\n可以顺着这个倾向聊，但不能因此改事实：${who.open_skill}` : "";
+  const seen = seenLine(npc);
   const prompt = [
     `身份：${npc.name}，${npc.role}。口气：${npc.voice}。在意：${npc.cares}。绝不：${npc.never}`,
+    seen ? `对方看见的是：${seen.replace(/^你看见/, "")}` : "",
     npc.public_line ? `会当众说：${npc.public_line}` : "",
     npc.opinion ? `看法：${npc.opinion}` : "",
     memories.length ? `记得：${memories.join("；")}` : "记得：没有",
@@ -1051,11 +1114,11 @@ async function mark(kind: string): Promise<void> {
 
 async function nextSkill(scene: Record<string, number>, previous: string): Promise<string> {
   const data = await completeJson(
-    "根据这些次数，用两三句写玩家接下来可能想看、想聊、想打的东西。不要发物品，不要完成任务，不要改已有的人。只返回 JSON：{\"skill\":\"\"}。",
+    "根据这些次数，写一句给后面生成用的话，说明以后多安排哪一类东西。不要写成对玩家的旁白，不要出现「玩家已经」。不要发物品，不要完成任务，不要改已有的人。只返回 JSON：{\"skill\":\"\"}。",
     JSON.stringify(scene),
   );
   const skill = data && typeof data === "object" ? text((data as { skill?: unknown }).skill, "") : "";
-  if (skill && !/给你|任务完成|获得|改身份/.test(skill)) return skill.slice(0, 160);
+  if (skill && !/给你|任务完成|获得|改身份|玩家已经|玩家接下来/.test(skill)) return skill.slice(0, 160);
   return heuristic(scene, previous);
 }
 
@@ -1238,11 +1301,7 @@ function freeEdge(regionId: string, tiles: string[][], edge: Edge, prefer: numbe
 function blocked(regionId: string, x: number, y: number, steps: number): boolean {
   if (npcAt(regionId, x, y)) return true;
   if (monsterAt(regionId, x, y, steps)) return true;
-  const prop = propAt(regionId, x, y);
-  if (!prop) return false;
-  if (prop.layer === "open") return false;
-  if (prop.is_loot) return false;
-  return true;
+  return false;
 }
 
 function npcAt(regionId: string, x: number, y: number): Npc | undefined {

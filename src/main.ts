@@ -16,7 +16,7 @@ type View = {
   saved: boolean;
   log: string[];
   map: Cell[][];
-  atlas: Array<{ x: number; y: number; ch: string; name: string; sighting: string; here: boolean; seen: boolean }>;
+  atlas: Array<{ x: number; y: number; ch: string; name: string; sighting: string; here: boolean; seen: boolean; generated: boolean }>;
   bag: Array<{ id: string; name: string; kind: string; qty: number; worn: boolean; slot: string; durability: number; affixName: string }>;
   worn: { hand: string; body: string; wear: string };
   canWear: boolean;
@@ -35,6 +35,14 @@ let pending: string | null = null;
 let atlasLine = "";
 let note = "";
 let models: string[] = [];
+let watching = 0;
+
+type Progress = {
+  busy: boolean;
+  lines: string[];
+  current: string;
+  atlas: Array<{ x: number; y: number; biome: string }>;
+};
 
 const legend = [
   ["*", "你"],
@@ -42,12 +50,14 @@ const legend = [
   ['"', "村里的路"],
   ["~", "野地"],
   ["+", "过不去"],
-  ["i", "可以说话的人"],
-  ["&", "能买卖的人"],
-  ["?", "有事拜托你的人"],
-  ["%", "可以看的东西，或掉在地上的东西"],
-  ["w", "会挡路的东西"],
-  ["!", "这一带最难对付的"],
+  ["!", "这里有事可以接"],
+  ["?", "可以把事情交上"],
+  ["i", "接了还没做完"],
+  ["$", "商人"],
+  ["p", "没有事情的人"],
+  ["%", "能用的东西"],
+  ["w", "会挡路的怪物"],
+  ["W", "这一带最难对付的"],
   ["<", "世界西边，走出去会到另一处"],
   [">", "世界东边"],
   ["^", "世界北边"],
@@ -72,9 +82,12 @@ async function go(dir: string): Promise<void> {
   }
   busy = true;
   try {
+    if (needsFresh(dir)) watchGeneration();
     view = await post("/api/move", { dir });
+    stopWatch();
     render();
   } finally {
+    stopWatch();
     busy = false;
     const next = pending;
     pending = null;
@@ -89,6 +102,71 @@ async function post(url: string, body: unknown): Promise<View> {
     body: JSON.stringify(body),
   });
   return (await response.json()) as View;
+}
+
+function needsFresh(dir: string): boolean {
+  if (!view?.map.length) return false;
+  const height = view.map.length;
+  const width = view.map[0]?.length ?? 0;
+  let px = -1;
+  let py = -1;
+  view.map.forEach((row, y) => {
+    row.forEach((cell, x) => {
+      if (cell.ch === "*") {
+        px = x;
+        py = y;
+      }
+    });
+  });
+  const step: Record<string, [number, number]> = { n: [0, -1], s: [0, 1], w: [-1, 0], e: [1, 0] };
+  const delta = step[dir];
+  if (!delta || px < 0) return false;
+  const nx = px + delta[0];
+  const ny = py + delta[1];
+  if (ny >= 0 && nx >= 0 && ny < height && nx < width) return false;
+  const here = view.atlas.find((cell) => cell.here);
+  if (!here) return true;
+  const next = view.atlas.find((cell) => cell.x === here.x + delta[0] && cell.y === here.y + delta[1]);
+  if (!next) return true;
+  return !next.generated;
+}
+
+function watchGeneration(): void {
+  stopWatch();
+  const paint = (): void => {
+    void fetch("/api/progress")
+      .then((response) => response.json())
+      .then((data: Progress) => paintGeneration(data))
+      .catch(() => undefined);
+  };
+  paint();
+  watching = window.setInterval(paint, 500);
+}
+
+function stopWatch(): void {
+  if (!watching) return;
+  window.clearInterval(watching);
+  watching = 0;
+}
+
+function paintGeneration(progress: Progress): void {
+  if (!app) return;
+  const width = Math.max(0, ...progress.atlas.map((cell) => cell.x)) + 1;
+  const height = Math.max(0, ...progress.atlas.map((cell) => cell.y)) + 1;
+  const grid: string[] = [];
+  if (progress.atlas.length) {
+    for (let y = 0; y < height; y += 1) {
+      let line = "";
+      for (let x = 0; x < width; x += 1) {
+        const cell = progress.atlas.find((item) => item.x === x && item.y === y);
+        const ch = !cell ? " " : cell.biome === "town" ? "0" : cell.biome === "village" ? '"' : "~";
+        line += `<span>${esc(ch)}</span>`;
+      }
+      grid.push(line);
+    }
+  }
+  const lines = progress.lines.length ? progress.lines : ["正在准备…"];
+  app.innerHTML = `<div id="column"><h1>my-ai-game</h1>${grid.length ? `<div id="atlas">${grid.join("<br>")}</div>` : ""}<div id="log">${lines.map((line) => `<div>${esc(line)}</div>`).join("")}</div></div>`;
 }
 
 async function load(): Promise<void> {
@@ -113,11 +191,11 @@ function render(): void {
     </div>`;
     document.querySelector("#enter")?.addEventListener("click", () => {
       const pitch = (document.querySelector("#pitch") as HTMLTextAreaElement | null)?.value ?? "";
-      note = "正在生成这片地方…";
-      render();
+      watchGeneration();
       void post("/api/start", { pitch }).then((next) => {
         note = "";
         view = next;
+        stopWatch();
         render();
       });
     });
@@ -127,7 +205,6 @@ function render(): void {
   app.innerHTML = `<div id="column">
     <h1>my-ai-game</h1>
     <div id="status">体力 ${meter(view.hp, view.maxHp)} ${view.hp}/${view.maxHp}${view.maxMp > 0 ? `　蓝 ${meter(view.mp, view.maxMp)} ${view.mp}/${view.maxMp}` : ""}　钱 ${view.gold}　步 ${view.steps}${saved}<br>${esc(view.world)} · ${esc(view.region)}${view.combat ? `<br>${esc(view.combat.name)} 体力 ${meter(view.combat.hp, view.combat.max)} ${view.combat.hp}/${view.combat.max}${view.combat.maxMp > 0 ? `　蓝 ${meter(view.combat.mp, view.combat.maxMp)} ${view.combat.mp}/${view.combat.maxMp}` : ""}` : ""}</div>
-    ${view.lean ? `<div id="lean">${esc(view.lean)}</div>` : ""}
     <div id="log">${view.log.map((line) => `<div>${esc(line)}</div>`).join("") || "<div>……</div>"}</div>
     <div id="map">${drawMap(view.map)}</div>
     <div id="tabs">${["地图", "舆图", "行囊", "任务", "图例", "设置"].map((name) => `<button type="button" data-tab="${name}">${name}</button>`).join("")}</div>
@@ -175,12 +252,8 @@ function drawMap(rows: Cell[][]): string {
     .join("<br>");
 }
 
-function memories(talk: NonNullable<View["talk"]>): string {
-  if (!talk.memories.length) return "";
-  const rows = talk.memories
-    .map((row) => `<div class="row">${esc(row.text)} <button type="button" data-act="forget:${esc(row.id)}">忘掉这句</button></div>`)
-    .join("");
-  return `<details><summary>他记住的</summary>${rows}</details>`;
+function memories(_talk: NonNullable<View["talk"]>): string {
+  return "";
 }
 
 function panel(): string {
@@ -303,11 +376,11 @@ function bindPanel(): void {
   document.querySelector("#export-save")?.addEventListener("click", () => void downloadSave());
   document.querySelector("#again-go")?.addEventListener("click", () => {
     const pitch = (document.querySelector("#again") as HTMLTextAreaElement | null)?.value ?? "";
-    note = "正在生成另一处…";
-    render();
+    watchGeneration();
     void post("/api/start", { pitch }).then((next) => {
       note = "";
       view = next;
+      stopWatch();
       render();
     });
   });

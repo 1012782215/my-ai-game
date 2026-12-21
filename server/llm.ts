@@ -8,12 +8,17 @@ export function llmReady(): boolean {
 }
 
 export async function completeJson(system: string, user: string): Promise<unknown | null> {
-  if (!llmReady()) return null;
+  const started = Date.now();
+  if (!llmReady()) {
+    console.log(`[gen] 问模型 ${Date.now() - started}ms 模型=否`);
+    return null;
+  }
   try {
     const config = readConfig();
     const hash = createHash("sha256").update(`${config.llm.model}\n${system}\n${user}`).digest("hex");
     const cached = get<{ body: string }>("SELECT body FROM llm_cache WHERE hash = ?", hash);
     if (cached) {
+      console.log(`[gen] 问模型 ${Date.now() - started}ms 模型=缓存`);
       try {
         return JSON.parse(cached.body) as unknown;
       } catch {
@@ -25,13 +30,20 @@ export async function completeJson(system: string, user: string): Promise<unknow
     if (!parsed) {
       const repair = await callModel("把下面的文字收成一个 JSON 对象，不要 markdown。", body || user, 0.2);
       const repaired = parseJson(repair);
-      if (!repaired) return null;
+      if (!repaired) {
+        console.log(`[gen] 问模型 ${Date.now() - started}ms 模型=否`);
+        return null;
+      }
       store(hash, repaired);
+      console.log(`[gen] 问模型 ${Date.now() - started}ms 模型=是`);
       return repaired;
     }
     store(hash, parsed);
+    console.log(`[gen] 问模型 ${Date.now() - started}ms 模型=是`);
     return parsed;
-  } catch {
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.log(`[gen] 问模型 ${Date.now() - started}ms 模型=否 ${message.slice(0, 120)}`);
     return null;
   }
 }

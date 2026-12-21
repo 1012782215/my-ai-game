@@ -5,6 +5,7 @@ import { listModels, testModel } from "./llm.ts";
 import { act, move, startGame, talk } from "./play.ts";
 import { text } from "./util.ts";
 import { buildView, snapshot } from "./view.ts";
+import { progressSnapshot } from "./progress.ts";
 
 let ready = false;
 let chain: Promise<unknown> = Promise.resolve();
@@ -28,6 +29,11 @@ export function attachApi(req: IncomingMessage, res: ServerResponse, next: (err?
   const url = req.url?.split("?")[0] ?? "";
   if (!url.startsWith("/api/")) {
     next();
+    return;
+  }
+  if (req.method === "GET" && url === "/api/progress") {
+    boot();
+    send(res, 200, progressSnapshot());
     return;
   }
   boot();

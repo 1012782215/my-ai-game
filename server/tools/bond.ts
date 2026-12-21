@@ -13,6 +13,7 @@ export type BondDraft = {
   say: string;
   wronged: string;
   cares: boolean;
+  mark: string;
 };
 
 export async function inventBonds(ctx: NameContext): Promise<BondDraft[]> {
@@ -46,6 +47,7 @@ function readBond(value: unknown): BondDraft | null {
     say: text(row.say, `我这边有一桩${bond}，是{other}。`).slice(0, 40),
     wronged: text(row.wronged, `{other}的事，我记着。`).slice(0, 40),
     cares: row.cares !== false && row.cares !== 0 && row.cares !== "false",
+    mark: text(row.mark, "").slice(0, 16),
   };
 }
 
