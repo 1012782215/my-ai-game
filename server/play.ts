@@ -1,7 +1,9 @@
 import { SKILLS } from "./skills.ts";
-import { completeJson } from "./llm.ts";
+import { completeJsonSoft, isLlmHardError, llmReady } from "./llm.ts";
 import { all, get, run } from "./db.ts";
-import { createWorld, generateRegion, mintRare, placePlayer } from "./worldgen.ts";
+import { createWorld, dropWorld, generateRegion, mintRare, placePlayer } from "./worldgen.ts";
+import { clearPlayNote, setPlayNote } from "./note.ts";
+import { modelStats } from "./progress.ts";
 import { readRelations } from "./persona.ts";
 import {
   blankMask,
@@ -123,10 +125,24 @@ const STEP: Record<string, [number, number, Edge]> = {
 export async function startGame(pitch: string): Promise<void> {
   const who = player();
   openJob();
+  let worldId = "";
   try {
-    const id = await createWorld(pitch.trim() || "一片还能走路的地方");
-    await placePlayer(id, who);
+    worldId = await createWorld(pitch.trim() || "一片还能走路的地方");
+    await placePlayer(worldId, who);
     await arrived();
+    const stats = modelStats();
+    if (llmReady() && stats.no > 0) {
+      setPlayNote("有些名字是离线拼的，想更贴开局那段话，可在设置里改配置后另开一局。");
+    } else {
+      clearPlayNote();
+    }
+  } catch (error) {
+    if (isLlmHardError(error)) {
+      if (worldId) dropWorld(worldId);
+      setPlayNote(error.message);
+      return;
+    }
+    throw error;
   } finally {
     closeJob();
   }
@@ -177,7 +193,7 @@ export async function move(dir: string): Promise<void> {
   const npc = npcAt(region.id, nx, ny);
   if (npc) {
     run("UPDATE player SET mode = 'talk', focus_id = ? WHERE id = 1", npc.id);
-    journal(greeting(npc), stepped.steps);
+    journal(await greeting(npc, stepped.world_id), stepped.steps);
     const seen = seenLine(npc);
     if (seen) journal(seen, stepped.steps);
     return;
@@ -198,7 +214,7 @@ export async function talk(saying: string): Promise<void> {
   journal(`你：${line}`, who.steps);
   const answer = await askNpc(npc, who, line);
   if (!answer) {
-    journal("对方看着你，没有接话。", who.steps);
+    journal(await silenceLine(npc, who.world_id), who.steps);
     return;
   }
   journal(`${npc.name}：${answer.say}`, who.steps);
@@ -232,8 +248,8 @@ export async function act(action: string): Promise<void> {
   if (action === "flee") return flee();
   if (action.startsWith("buy:")) return buy(action.slice(4));
   if (action.startsWith("sell:")) return sell(action.slice(5));
-  if (action.startsWith("accept:")) return acceptQuest(action.slice(7));
-  if (action.startsWith("turnin:")) return turnIn(action.slice(7));
+  if (action.startsWith("accept:")) return await acceptQuest(action.slice(7));
+  if (action.startsWith("turnin:")) return await turnIn(action.slice(7));
   if (action.startsWith("betray:")) return betray(action.slice(7));
   if (action.startsWith("forget:")) forget(action.slice(7));
 }
@@ -255,41 +271,60 @@ async function leave(edge: Edge): Promise<void> {
     await cross(edge, who, world, region);
     return;
   }
-  await generateRegion(world.id, nx, ny);
+  try {
+    await generateRegion(world.id, nx, ny);
+  } catch (error) {
+    if (isLlmHardError(error)) {
+      setPlayNote(error.message);
+      return;
+    }
+    throw error;
+  }
   await land(world.id, nx, ny, oppositeEdge(edge), edge === "E" || edge === "W" ? who.y : who.x, region.local_w, region.local_h);
+  clearPlayNote();
 }
 
 async function cross(edge: Edge, who: Player, world: World, region: Region): Promise<void> {
   openJob();
-  try {
-  const seam = get<{ a_world: string; a_edge: string; b_world: string; b_edge: string }>(
-    "SELECT a_world, a_edge, b_world, b_edge FROM seams WHERE (a_world = ? AND a_edge = ?) OR (b_world = ? AND b_edge = ?)",
-    world.id,
-    edge,
-    world.id,
-    edge,
-  );
+  let created = false;
   let destId = "";
-  let landEdge: Edge = oppositeEdge(edge);
-  if (seam && seam.a_world === world.id && seam.a_edge === edge) {
-    destId = seam.b_world;
-    landEdge = seam.b_edge as Edge;
-  } else if (seam && seam.b_world === world.id && seam.b_edge === edge) {
-    destId = seam.a_world;
-    landEdge = seam.a_edge as Edge;
-  } else {
-    destId = await createWorld(`${world.pitch}\n从${world.name}的边境过来。`, borderNote(world, edge));
-    run("INSERT INTO seams (id, a_world, a_edge, b_world, b_edge) VALUES (?, ?, ?, ?, ?)", nid(), world.id, edge, destId, landEdge);
-  }
-  const dest = worldOf(destId);
-  if (!dest) return;
-  const rx = landEdge === "W" ? 0 : landEdge === "E" ? dest.width - 1 : mapRow(who.rx, world.width, dest.width);
-  const ry = landEdge === "N" ? 0 : landEdge === "S" ? dest.height - 1 : mapRow(who.ry, world.height, dest.height);
-  await generateRegion(destId, rx, ry);
-  run("UPDATE worlds SET sighting = ? WHERE id = ?", `${region.name}：${sightOf(region.id)}`.slice(0, 120), world.id);
-  journal(`你走出了${world.name}。`, who.steps);
-  await land(destId, rx, ry, landEdge, edge === "E" || edge === "W" ? who.y : who.x, region.local_w, region.local_h);
-  await mark("cross");
+  try {
+    const seam = get<{ a_world: string; a_edge: string; b_world: string; b_edge: string }>(
+      "SELECT a_world, a_edge, b_world, b_edge FROM seams WHERE (a_world = ? AND a_edge = ?) OR (b_world = ? AND b_edge = ?)",
+      world.id,
+      edge,
+      world.id,
+      edge,
+    );
+    let landEdge: Edge = oppositeEdge(edge);
+    if (seam && seam.a_world === world.id && seam.a_edge === edge) {
+      destId = seam.b_world;
+      landEdge = seam.b_edge as Edge;
+    } else if (seam && seam.b_world === world.id && seam.b_edge === edge) {
+      destId = seam.a_world;
+      landEdge = seam.a_edge as Edge;
+    } else {
+      destId = await createWorld(`${world.pitch}\n从${world.name}的边境过来。`, borderNote(world, edge));
+      created = true;
+      run("INSERT INTO seams (id, a_world, a_edge, b_world, b_edge) VALUES (?, ?, ?, ?, ?)", nid(), world.id, edge, destId, landEdge);
+    }
+    const dest = worldOf(destId);
+    if (!dest) return;
+    const rx = landEdge === "W" ? 0 : landEdge === "E" ? dest.width - 1 : mapRow(who.rx, world.width, dest.width);
+    const ry = landEdge === "N" ? 0 : landEdge === "S" ? dest.height - 1 : mapRow(who.ry, world.height, dest.height);
+    await generateRegion(destId, rx, ry);
+    run("UPDATE worlds SET sighting = ? WHERE id = ?", `${region.name}：${sightOf(region.id)}`.slice(0, 120), world.id);
+    journal(`你走出了${world.name}。`, who.steps);
+    await land(destId, rx, ry, landEdge, edge === "E" || edge === "W" ? who.y : who.x, region.local_w, region.local_h);
+    await mark("cross");
+    clearPlayNote();
+  } catch (error) {
+    if (isLlmHardError(error)) {
+      if (created && destId) dropWorld(destId);
+      setPlayNote(error.message);
+      return;
+    }
+    throw error;
   } finally {
     closeJob();
   }
@@ -357,9 +392,44 @@ async function touchProp(prop: Prop, who: Player): Promise<boolean> {
   return true;
 }
 
-function greeting(npc: Npc): string {
-  if (cold(npc.id)) return `${npc.name}：你还来做什么。`;
-  return `${npc.name}：你好，我是${npc.name}，有什么需要我帮忙的吗？`;
+async function greeting(npc: Npc, worldId: string | null): Promise<string> {
+  const warmth = warmthOf(npc);
+  const fallback =
+    warmth === "cold"
+      ? `${npc.name}：你还来做什么。`
+      : warmth === "known"
+        ? `${npc.name}：又见面了。`
+        : `${npc.name}：我是${npc.name}。`;
+  const tone = worldTone(worldId);
+  const relation =
+    warmth === "cold" ? "冷淡，对玩家不高兴或记仇" : warmth === "known" ? "打过交道，不算陌生" : "刚见面的陌生人";
+  const data = await completeJsonSoft(
+    "按这个人的人设、地方调子，以及和玩家的关系，说一句见面时先开口的话。不要默认成客服式「有什么需要我帮忙」；商人可以顺带提买卖，普通人按身份自己开口。短。不要给东西，不要新编人名地名。只返回 JSON：{\"say\":\"\"}。",
+    `${tone}\n说话的人：${npc.name}，${npc.role}。口气：${npc.voice}。在意：${npc.cares}。绝不：${npc.never}\n和玩家的关系：${relation}\n看法：${npc.opinion || "还没有"}\n是否卖东西：${npc.shop ? "是" : "否"}\n会当众说：${npc.public_line || "无"}\n外貌：${seenLine(npc) || "平常"}`,
+  );
+  const say = data && typeof data === "object" ? text((data as { say?: unknown }).say, "") : "";
+  if (!say || /给你|获得|新任务|任务完成/.test(say)) return fallback;
+  return `${npc.name}：${say.slice(0, 80)}`;
+}
+
+async function silenceLine(npc: Npc, worldId: string | null): Promise<string> {
+  const fallback = "对方看着你，没有接话。";
+  const warmth = warmthOf(npc);
+  const tone = worldTone(worldId);
+  const mood = warmth === "cold" ? "冷淡" : warmth === "known" ? "熟一点但仍可能不接话" : "陌生";
+  const data = await completeJsonSoft(
+    "对方没接话。用旁白写一句短观察，贴合这个人、地方调子和关系。不要替对方说话太长，不要给东西。只返回 JSON：{\"line\":\"\"}。",
+    `${tone}\n对方：${npc.name}，${npc.role}。口气：${npc.voice}。关系：${mood}`,
+  );
+  const line = data && typeof data === "object" ? text((data as { line?: unknown }).line, "") : "";
+  if (!line || /给你|获得|新任务|任务完成/.test(line)) return fallback;
+  return line.slice(0, 80);
+}
+
+function warmthOf(npc: Npc): "cold" | "known" | "stranger" {
+  if (cold(npc.id)) return "cold";
+  if (npc.talk_turns > 0 || Boolean(npc.opinion?.trim())) return "known";
+  return "stranger";
 }
 
 function seenLine(npc: Npc): string {
@@ -584,7 +654,7 @@ async function chooseFoe(mob: Mob, who: Player): Promise<FoeAct> {
       return "attack=普通攻击";
     })
     .join("、");
-  const data = await completeJson(
+  const data = await completeJsonSoft(
     "只替这只怪选一个它付得起的动作。你不知道对方这一下要做什么。只返回 JSON：{\"act\":\"\"}。act 必须是清单里的编号。不要起新名字，不要改伤害。",
     `它叫${mob.name}。性子：${mob.temperament || "没有"}。\n它的体力 ${mob.hp}/${mob.max_hp}，蓝 ${mob.mp}/${mob.max_mp}。\n对方体力 ${who.hp}/${who.max_hp}，蓝 ${who.mp}/${effectiveMaxMp(who) || who.mp}。\n上一回合：${who.last_fight || "还没交过手。"}\n付得起的动作：${listed}`,
   );
@@ -932,7 +1002,7 @@ async function sell(itemId: string): Promise<void> {
   journal(`你卖掉${item.name}，拿到${price}钱。`, who.steps);
 }
 
-function acceptQuest(id: string): void {
+async function acceptQuest(id: string): Promise<void> {
   const who = player();
   const quest = get<Quest>("SELECT * FROM quests WHERE id = ?", id);
   if (!who || !quest || quest.status !== "offered" || quest.giver_id !== who.focus_id) return;
@@ -940,7 +1010,7 @@ function acceptQuest(id: string): void {
   journal(quest.phrase || "你答应了。", who.steps);
   event(here()?.id, `你答应了${quest.phrase || quest.target_name}。`);
   progressVisit(here()?.id ?? "");
-  void mark("quest");
+  await mark("quest");
 }
 
 async function turnIn(id: string): Promise<void> {
@@ -967,19 +1037,47 @@ async function turnIn(id: string): Promise<void> {
     who.steps,
   );
   const npc = who.focus_id ? get<Npc>("SELECT * FROM npcs WHERE id = ?", who.focus_id) : undefined;
-  const said = npc ? await doneLine(npc, quest) : "事情办完了。";
+  const said = npc ? await doneLine(npc, quest, who.world_id) : "事情办完了。";
   if (npc) journal(`${npc.name}：${said}`, who.steps);
-  void mark("quest");
+  if (quest.template === "boss" && who.world_id) {
+    const wrap = await wrapGoalDone(quest, who.world_id, npc);
+    run("UPDATE worlds SET goal_done = ? WHERE id = ?", wrap, who.world_id);
+    journal(wrap, who.steps);
+  }
+  await mark("quest");
 }
 
-async function doneLine(npc: Npc, quest: Quest): Promise<string> {
-  const data = await completeJson(
-    "用这个人的口气说一句，这件事办完了。不要再给东西，不要再派新任务。只返回 JSON：{\"say\":\"\"}。",
-    `${npc.name}，${npc.role}。口气：${npc.voice}。这件事：${quest.phrase}`,
+async function doneLine(npc: Npc, quest: Quest, worldId: string | null): Promise<string> {
+  const tone = worldTone(worldId);
+  const data = await completeJsonSoft(
+    "用这个人的口气说一句，这件事办完了。要贴合人设和这片地方的调子。不要再给东西，不要再派新任务，不要新编人名地名。只返回 JSON：{\"say\":\"\"}。",
+    `${tone}\n说话的人：${npc.name}，${npc.role}。口气：${npc.voice}。在意：${npc.cares}。\n这件事：${quest.phrase || quest.target_name}\n外貌：${seenLine(npc) || "平常"}`,
   );
   const say = data && typeof data === "object" ? text((data as { say?: unknown }).say, "") : "";
   if (!say || /给你|获得|新任务|任务完成/.test(say)) return "事情办完了。";
   return say.slice(0, 80);
+}
+
+async function wrapGoalDone(quest: Quest, worldId: string, npc?: Npc): Promise<string> {
+  const fallback = "这一带最难对付的已经了结。";
+  const tone = worldTone(worldId);
+  const data = await completeJsonSoft(
+    "用旁白写一句短话，说明这片地方的大事已经了结。要贴合调子和这件事的说法。不要发奖励，不要新编人名地名。只返回 JSON：{\"line\":\"\"}。",
+    `${tone}\n大事：${quest.phrase || quest.target_name}\n交差的人：${npc ? `${npc.name}，${npc.role}` : "有人"}`,
+  );
+  const line = data && typeof data === "object" ? text((data as { line?: unknown }).line, "") : "";
+  if (!line || /给你|获得|新任务|任务完成/.test(line)) return fallback;
+  return line.slice(0, 80);
+}
+
+function worldTone(worldId: string | null | undefined): string {
+  if (!worldId) return "";
+  const row = get<{ tone: string; pitch: string; name: string }>(
+    "SELECT tone, pitch, name FROM worlds WHERE id = ?",
+    worldId,
+  );
+  if (!row) return "";
+  return `世界：${row.name}\n开局话：${row.pitch}\n调子：${row.tone}`;
 }
 
 function forget(id: string): void {
@@ -1045,7 +1143,9 @@ async function askNpc(npc: Npc, who: Player, line: string): Promise<{ say: strin
   );
   const skill = who.open_skill ? `\n可以顺着这个倾向聊，但不能因此改事实：${who.open_skill}` : "";
   const seen = seenLine(npc);
+  const tone = worldTone(who.world_id);
   const prompt = [
+    tone,
     `身份：${npc.name}，${npc.role}。口气：${npc.voice}。在意：${npc.cares}。绝不：${npc.never}`,
     seen ? `对方看见的是：${seen.replace(/^你看见/, "")}` : "",
     npc.public_line ? `会当众说：${npc.public_line}` : "",
@@ -1064,7 +1164,7 @@ async function askNpc(npc: Npc, who: Player, line: string): Promise<{ say: strin
     .join("\n");
   let extra = "";
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    const data = await completeJson(SKILLS.talk, `${prompt}\n${extra}`);
+    const data = await completeJsonSoft(SKILLS.talk, `${prompt}\n${extra}`);
     if (!data || typeof data !== "object") return null;
     const say = text((data as { say?: unknown }).say, "");
     const memory = text((data as { memory?: unknown }).memory, "");
@@ -1082,9 +1182,10 @@ async function askNpc(npc: Npc, who: Player, line: string): Promise<{ say: strin
 }
 
 async function reflect(npc: Npc, who: Player): Promise<void> {
-  const data = await completeJson(
-    "用一句话写下这个人对玩家的看法。不要发东西，不要宣布任务完成。只返回 JSON：{\"opinion\":\"\"}。",
-    `${npc.name}，${npc.role}。已有看法：${npc.opinion || "没有"}。玩家步数 ${who.steps}。`,
+  const tone = worldTone(who.world_id);
+  const data = await completeJsonSoft(
+    "用一句话写下这个人对玩家的看法。要贴合人设和地方调子。不要发东西，不要宣布任务完成。只返回 JSON：{\"opinion\":\"\"}。",
+    `${tone}\n${npc.name}，${npc.role}。口气：${npc.voice}。已有看法：${npc.opinion || "没有"}。玩家步数 ${who.steps}。`,
   );
   const opinion = data && typeof data === "object" ? text((data as { opinion?: unknown }).opinion, "") : "";
   if (opinion && !badSpeech(opinion, "")) run("UPDATE npcs SET opinion = ? WHERE id = ?", opinion.slice(0, 80), npc.id);
@@ -1094,7 +1195,7 @@ async function writeSighting(regionId: string): Promise<void> {
   const events = all<{ text: string }>("SELECT text FROM region_events WHERE region_id = ? ORDER BY step", regionId).map((row) => row.text);
   let line = "你来过这里。";
   if (events.length) {
-    const data = await completeJson(SKILLS.sighting, events.join("\n"));
+    const data = await completeJsonSoft(SKILLS.sighting, events.join("\n"));
     const got = data && typeof data === "object" ? text((data as { sighting?: unknown }).sighting, "") : "";
     line = (got || events[0] || line).slice(0, 80);
   }
@@ -1113,7 +1214,7 @@ async function mark(kind: string): Promise<void> {
 }
 
 async function nextSkill(scene: Record<string, number>, previous: string): Promise<string> {
-  const data = await completeJson(
+  const data = await completeJsonSoft(
     "根据这些次数，写一句给后面生成用的话，说明以后多安排哪一类东西。不要写成对玩家的旁白，不要出现「玩家已经」。不要发物品，不要完成任务，不要改已有的人。只返回 JSON：{\"skill\":\"\"}。",
     JSON.stringify(scene),
   );
@@ -1223,11 +1324,19 @@ function applyRules(regionId: string, rx: number, ry: number): void {
 
 function progressVisit(regionId: string): void {
   if (!regionId) return;
+  const place = get<{ name: string }>("SELECT name FROM regions WHERE id = ?", regionId)?.name ?? "";
   const quests = all<Quest>("SELECT * FROM quests WHERE status = 'active' AND template = 'visit' AND target_ref = ?", regionId);
   for (const quest of quests) {
     if (quest.count_have >= quest.count_need) continue;
     bumpQuest(quest);
-    journal("你到了要去的地方。", player()?.steps ?? 0);
+    const line = quest.phrase
+      ? place
+        ? `${quest.phrase}——你到了${place}。`
+        : `${quest.phrase}——你到了。`
+      : place
+        ? `你到了${place}。`
+        : "你到了要去的地方。";
+    journal(line, player()?.steps ?? 0);
   }
 }
 

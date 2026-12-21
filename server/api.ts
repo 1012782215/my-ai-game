@@ -1,11 +1,12 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { databaseError, initDatabase } from "./db.ts";
 import { readConfig, writeConfig } from "./config.ts";
-import { listModels, testModel } from "./llm.ts";
+import { isLlmHardError, listModels, testModel } from "./llm.ts";
 import { act, move, startGame, talk } from "./play.ts";
 import { text } from "./util.ts";
 import { buildView, snapshot } from "./view.ts";
 import { progressSnapshot } from "./progress.ts";
+import { clearPlayNote, setPlayNote } from "./note.ts";
 
 let ready = false;
 let chain: Promise<unknown> = Promise.resolve();
@@ -25,18 +26,31 @@ function enqueue<T>(job: () => Promise<T>): Promise<T> {
   return run;
 }
 
+function freePath(method: string, url: string): boolean {
+  if (method === "GET" && url === "/api/progress") return true;
+  if (method === "GET" && url === "/api/state") return true;
+  if (method === "GET" && url === "/api/export") return true;
+  if (method === "GET" && url === "/api/models") return true;
+  if (method === "POST" && url === "/api/settings") return true;
+  if (method === "POST" && url === "/api/llm/test") return true;
+  return false;
+}
+
 export function attachApi(req: IncomingMessage, res: ServerResponse, next: (err?: unknown) => void): void {
   const url = req.url?.split("?")[0] ?? "";
   if (!url.startsWith("/api/")) {
     next();
     return;
   }
-  if (req.method === "GET" && url === "/api/progress") {
-    boot();
-    send(res, 200, progressSnapshot());
+  boot();
+  const method = req.method ?? "GET";
+  if (freePath(method, url)) {
+    void handle(req, res, url).catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      send(res, 500, { error: message });
+    });
     return;
   }
-  boot();
   void enqueue(() => handle(req, res, url)).catch((error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);
     send(res, 500, { error: message });
@@ -46,6 +60,10 @@ export function attachApi(req: IncomingMessage, res: ServerResponse, next: (err?
 async function handle(req: IncomingMessage, res: ServerResponse, url: string): Promise<void> {
   if (databaseError() && url !== "/api/state") {
     send(res, 500, buildView());
+    return;
+  }
+  if (req.method === "GET" && url === "/api/progress") {
+    send(res, 200, progressSnapshot());
     return;
   }
   if (req.method === "GET" && url === "/api/export") {
@@ -58,13 +76,23 @@ async function handle(req: IncomingMessage, res: ServerResponse, url: string): P
   }
   if (req.method === "POST" && url === "/api/start") {
     const data = await readBody(req);
-    await startGame(text(data.pitch, ""));
+    try {
+      await startGame(text(data.pitch, ""));
+    } catch (error) {
+      if (!isLlmHardError(error)) throw error;
+      setPlayNote(error.message);
+    }
     send(res, 200, buildView());
     return;
   }
   if (req.method === "POST" && url === "/api/move") {
     const data = await readBody(req);
-    await move(text(data.dir, ""));
+    try {
+      await move(text(data.dir, ""));
+    } catch (error) {
+      if (!isLlmHardError(error)) throw error;
+      setPlayNote(error.message);
+    }
     send(res, 200, buildView());
     return;
   }
@@ -108,6 +136,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, url: string): P
         model: text(data.model, prev.llm.model),
       },
     });
+    clearPlayNote();
     send(res, 200, buildView());
     return;
   }

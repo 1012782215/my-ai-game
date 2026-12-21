@@ -4,6 +4,7 @@ type Action = { id: string; label: string };
 type View = {
   screen: "title" | "play" | "error";
   error: string;
+  note: string;
   world: string;
   region: string;
   hp: number;
@@ -21,11 +22,15 @@ type View = {
   worn: { hand: string; body: string; wear: string };
   canWear: boolean;
   quests: Array<{ id: string; line: string; status: string }>;
+  goal: string;
   talk: { name: string; shop: Array<{ id: string; name: string; price: number }>; memories: Array<{ id: string; text: string }> } | null;
   combat: { name: string; hp: number; max: number; mp: number; maxMp: number } | null;
   actions: Action[];
   settings: { baseUrl: string; model: string; hasKey: boolean; saveFile: string };
+  palette: Palette;
 };
+
+type Palette = { paper: string; ink: string; muted: string; quest: string; shop: string; foe: string };
 
 const app = document.querySelector("#app");
 let view: View | null = null;
@@ -36,12 +41,15 @@ let atlasLine = "";
 let note = "";
 let models: string[] = [];
 let watching = 0;
+let watchToken = 0;
 
 type Progress = {
   busy: boolean;
   lines: string[];
   current: string;
   atlas: Array<{ x: number; y: number; biome: string }>;
+  palette: Palette | null;
+  model: { yes: number; no: number; cache: number };
 };
 
 const legend = [
@@ -84,7 +92,9 @@ async function go(dir: string): Promise<void> {
   try {
     if (needsFresh(dir)) watchGeneration();
     view = await post("/api/move", { dir });
-    stopWatch();
+    render();
+  } catch (error) {
+    note = error instanceof Error ? error.message : String(error);
     render();
   } finally {
     stopWatch();
@@ -101,7 +111,13 @@ async function post(url: string, body: unknown): Promise<View> {
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   });
-  return (await response.json()) as View;
+  const next = (await response.json()) as Partial<View> & { error?: string };
+  if (!response.ok || !next.screen || (next.screen !== "title" && next.screen !== "play" && next.screen !== "error")) {
+    throw new Error(typeof next.error === "string" && next.error ? next.error : "请求失败，请稍后再试。");
+  }
+  const viewNext = next as View;
+  if (typeof viewNext.note === "string") note = viewNext.note;
+  return viewNext;
 }
 
 function needsFresh(dir: string): boolean {
@@ -133,10 +149,15 @@ function needsFresh(dir: string): boolean {
 
 function watchGeneration(): void {
   stopWatch();
+  const token = ++watchToken;
   const paint = (): void => {
+    if (token !== watchToken) return;
     void fetch("/api/progress")
       .then((response) => response.json())
-      .then((data: Progress) => paintGeneration(data))
+      .then((data: Progress) => {
+        if (token !== watchToken) return;
+        paintGeneration(data);
+      })
       .catch(() => undefined);
   };
   paint();
@@ -144,6 +165,7 @@ function watchGeneration(): void {
 }
 
 function stopWatch(): void {
+  watchToken += 1;
   if (!watching) return;
   window.clearInterval(watching);
   watching = 0;
@@ -166,48 +188,75 @@ function paintGeneration(progress: Progress): void {
     }
   }
   const lines = progress.lines.length ? progress.lines : ["正在准备…"];
-  app.innerHTML = `<div id="column"><h1>my-ai-game</h1>${grid.length ? `<div id="atlas">${grid.join("<br>")}</div>` : ""}<div id="log">${lines.map((line) => `<div>${esc(line)}</div>`).join("")}</div></div>`;
+  const model = progress.model ?? { yes: 0, no: 0, cache: 0 };
+  const modelLine = `模型：用上 ${model.yes} 次，离线 ${model.no} 次，缓存 ${model.cache} 次`;
+  applyPalette(progress.palette);
+  app.innerHTML = `<div id="column"><h1>my-ai-game</h1>${grid.length ? `<div id="atlas">${grid.join("<br>")}</div>` : ""}<div id="log">${lines.map((line) => `<div>${esc(line)}</div>`).join("")}<div>${esc(modelLine)}</div></div></div>`;
+}
+
+function applyPalette(palette: Partial<Palette> | null | undefined): void {
+  const plain: Palette = { paper: "#ffffff", ink: "#000000", muted: "#666666", quest: "#000000", shop: "#000000", foe: "#000000" };
+  const root = document.documentElement;
+  (["paper", "ink", "muted", "quest", "shop", "foe"] as const).forEach((key) => {
+    const value = palette?.[key] ?? "";
+    root.style.setProperty(`--${key}`, /^#[0-9a-fA-F]{6}$/.test(value) ? value : plain[key]);
+  });
 }
 
 async function load(): Promise<void> {
   const response = await fetch("/api/state");
   view = (await response.json()) as View;
+  if (typeof view.note === "string") note = view.note;
   render();
 }
 
 function render(): void {
   if (!app || !view) return;
   if (view.screen === "error") {
+    applyPalette(null);
     app.innerHTML = `<div id="column"><h1>my-ai-game</h1><p>${esc(view.error || "存档打不开")}</p></div>`;
     return;
   }
   if (view.screen === "title") {
+    applyPalette(null);
+    if (view.note) note = view.note;
     app.innerHTML = `<div id="column">
       <h1>my-ai-game</h1>
       <p>写一段话，说明你要去的地方。</p>
       <textarea id="pitch"></textarea>
       <div><button id="enter" type="button">进入</button></div>
+      <p>可以不填模型，不填也能进。填了名字和见闻会更贴这段话。</p>
+      ${settingsForm()}
       <p id="hint">${esc(note)}</p>
     </div>`;
+    bindSettings();
     document.querySelector("#enter")?.addEventListener("click", () => {
       const pitch = (document.querySelector("#pitch") as HTMLTextAreaElement | null)?.value ?? "";
       watchGeneration();
-      void post("/api/start", { pitch }).then((next) => {
-        note = "";
-        view = next;
-        stopWatch();
-        render();
-      });
+      void post("/api/start", { pitch })
+        .then((next) => {
+          view = next;
+          if (typeof next.note === "string") note = next.note;
+          render();
+        })
+        .catch((error: unknown) => {
+          note = error instanceof Error ? error.message : String(error);
+          render();
+        })
+        .finally(() => stopWatch());
     });
     return;
   }
   const saved = view.saved ? " 已记下" : "";
+  if (typeof view.note === "string") note = view.note;
+  applyPalette(view.palette);
   app.innerHTML = `<div id="column">
     <h1>my-ai-game</h1>
-    <div id="status">体力 ${meter(view.hp, view.maxHp)} ${view.hp}/${view.maxHp}${view.maxMp > 0 ? `　蓝 ${meter(view.mp, view.maxMp)} ${view.mp}/${view.maxMp}` : ""}　钱 ${view.gold}　步 ${view.steps}${saved}<br>${esc(view.world)} · ${esc(view.region)}${view.combat ? `<br>${esc(view.combat.name)} 体力 ${meter(view.combat.hp, view.combat.max)} ${view.combat.hp}/${view.combat.max}${view.combat.maxMp > 0 ? `　蓝 ${meter(view.combat.mp, view.combat.maxMp)} ${view.combat.mp}/${view.combat.maxMp}` : ""}` : ""}</div>
-    <div id="log">${view.log.map((line) => `<div>${esc(line)}</div>`).join("") || "<div>……</div>"}</div>
+    <div id="status">体力 ${meter(view.hp, view.maxHp)} ${view.hp}/${view.maxHp}${view.maxMp > 0 ? `　蓝 ${meter(view.mp, view.maxMp)} ${view.mp}/${view.maxMp}` : ""}　钱 ${view.gold}　步 ${view.steps}${saved}<br>${esc(view.world)} · ${esc(view.region)}${view.goal ? `<br>大事：${esc(view.goal)}` : ""}${view.combat ? `<br>${esc(view.combat.name)} 体力 ${meter(view.combat.hp, view.combat.max)} ${view.combat.hp}/${view.combat.max}${view.combat.maxMp > 0 ? `　蓝 ${meter(view.combat.mp, view.combat.maxMp)} ${view.combat.mp}/${view.combat.maxMp}` : ""}` : ""}</div>
+    ${note ? `<p id="hint">${esc(note)}</p>` : ""}
     <div id="map">${drawMap(view.map)}</div>
-    <div id="tabs">${["地图", "舆图", "行囊", "任务", "图例", "设置"].map((name) => `<button type="button" data-tab="${name}">${name}</button>`).join("")}</div>
+    <div id="log">${view.log.map((line) => `<div>${esc(line)}</div>`).join("") || "<div>……</div>"}</div>
+    <div id="tabs">${["地图", "舆图", "行囊", "任务", "图例", "设置"].map((name) => `<button type="button" class="${tab === name ? "on" : ""}" data-tab="${name}">${name}</button>`).join("")}</div>
     <div id="panel">${panel()}</div>
     <div id="actions">${view.actions.map((action) => `<button type="button" data-act="${esc(action.id)}">${esc(action.label)}</button>`).join("")}</div>
     ${view.talk ? `<form id="say"><input id="line" autocomplete="off" placeholder="对${esc(view.talk.name)}说"><button type="submit">说</button></form>${memories(view.talk)}` : ""}
@@ -295,20 +344,15 @@ function panel(): string {
     return worn + (rows.join("") || "<div>空的。</div>");
   }
   if (tab === "任务") {
-    return view.quests.map((quest) => `<div class="row">${esc(quest.line)}</div>`).join("") || "<div>还没有人拜托你。</div>";
+    const goal = view.goal ? `<div class="row">大事：${esc(view.goal)}</div>` : "";
+    const rows = view.quests.map((quest) => `<div class="row">${esc(quest.line)}</div>`).join("");
+    return goal + (rows || "<div>还没有人拜托你。</div>");
   }
   if (tab === "图例") {
     return legend.map(([ch, name]) => `<div class="row">${esc(ch)}　${esc(name)}</div>`).join("") + "<div class=\"row\">走路用 W A S D。输入文字时，这些键只打字。</div>";
   }
   if (tab === "设置") {
-    const options = models.map((model) => `<option ${model === view?.settings.model ? "selected" : ""}>${esc(model)}</option>`).join("");
-    return `<div class="row">接口地址 <input id="base" value="${esc(view.settings.baseUrl)}"></div>
-      <div class="row">密钥 <input id="key" type="password" placeholder="${view.settings.hasKey ? "已保存，留空则不改" : "还没有"}"></div>
-      <div class="row">模型 <select id="models"><option value="">手写</option>${options}</select> <input id="model" value="${esc(view.settings.model)}"></div>
-      <button type="button" id="save-set">保存</button>
-      <button type="button" id="load-models">读取模型</button>
-      <button type="button" id="try-model">试一下</button>
-      <button type="button" id="clear-key">清除密钥</button>
+    return `${settingsForm()}
       <div class="row"><textarea id="again" placeholder="另开一局：再写一段话"></textarea></div>
       <button type="button" id="again-go">另开一局</button>
       <button type="button" id="export-save">导出一份给人看</button>
@@ -318,7 +362,42 @@ function panel(): string {
       <div class="row">导入：先关服务，用备份覆盖上面这个文件，再启动并刷新。</div>
       <p id="hint">${esc(note)}</p>`;
   }
-  return "<div>W 上，A 左，S 下，D 右。走到人面前可以说话。</div>";
+  return "<div>W 上，A 左，S 下，D 右。走上一个人就能说话。</div>";
+}
+
+function settingsForm(): string {
+  if (!view) return "";
+  const options = models.map((model) => `<option ${model === view?.settings.model ? "selected" : ""}>${esc(model)}</option>`).join("");
+  return `<div class="row">接口地址 <input id="base" value="${esc(view.settings.baseUrl)}"></div>
+    <div class="row">密钥 <input id="key" type="password" placeholder="${view.settings.hasKey ? "已保存，留空则不改" : "还没有"}"></div>
+    <div class="row">模型 <select id="models"><option value="">手写</option>${options}</select> <input id="model" value="${esc(view.settings.model)}"></div>
+    <button type="button" id="save-set">保存</button>
+    <button type="button" id="load-models">读取模型</button>
+    <button type="button" id="try-model">试一下</button>
+    <button type="button" id="clear-key">清除密钥</button>`;
+}
+
+function bindSettings(): void {
+  document.querySelector("#save-set")?.addEventListener("click", () => void saveSettings(false));
+  document.querySelector("#clear-key")?.addEventListener("click", () => void saveSettings(true));
+  document.querySelector("#load-models")?.addEventListener("click", async () => {
+    const response = await fetch("/api/models");
+    const data = (await response.json()) as { models?: string[]; error?: string };
+    models = data.models ?? [];
+    note = data.error || (models.length ? `读到 ${models.length} 个模型` : "没有模型");
+    render();
+  });
+  document.querySelector("#try-model")?.addEventListener("click", async () => {
+    const response = await fetch("/api/llm/test", { method: "POST" });
+    const data = (await response.json()) as { ok?: boolean; text?: string; error?: string };
+    note = data.ok ? `试过了：${data.text ?? ""}` : data.error || "没连上";
+    render();
+  });
+  document.querySelector("#models")?.addEventListener("change", (event) => {
+    const value = (event.target as HTMLSelectElement).value;
+    const input = document.querySelector("#model") as HTMLInputElement | null;
+    if (input && value) input.value = value;
+  });
 }
 
 function bindPanel(): void {
@@ -358,36 +437,22 @@ function bindPanel(): void {
       });
     });
   });
-  document.querySelector("#save-set")?.addEventListener("click", () => void saveSettings(false));
-  document.querySelector("#clear-key")?.addEventListener("click", () => void saveSettings(true));
-  document.querySelector("#load-models")?.addEventListener("click", async () => {
-    const response = await fetch("/api/models");
-    const data = (await response.json()) as { models?: string[]; error?: string };
-    models = data.models ?? [];
-    note = data.error || (models.length ? `读到 ${models.length} 个模型` : "没有模型");
-    render();
-  });
-  document.querySelector("#try-model")?.addEventListener("click", async () => {
-    const response = await fetch("/api/llm/test", { method: "POST" });
-    const data = (await response.json()) as { ok?: boolean; text?: string; error?: string };
-    note = data.ok ? `试过了：${data.text ?? ""}` : data.error || "没连上";
-    render();
-  });
+  bindSettings();
   document.querySelector("#export-save")?.addEventListener("click", () => void downloadSave());
   document.querySelector("#again-go")?.addEventListener("click", () => {
     const pitch = (document.querySelector("#again") as HTMLTextAreaElement | null)?.value ?? "";
     watchGeneration();
-    void post("/api/start", { pitch }).then((next) => {
-      note = "";
-      view = next;
-      stopWatch();
-      render();
-    });
-  });
-  document.querySelector("#models")?.addEventListener("change", (event) => {
-    const value = (event.target as HTMLSelectElement).value;
-    const input = document.querySelector("#model") as HTMLInputElement | null;
-    if (input && value) input.value = value;
+    void post("/api/start", { pitch })
+      .then((next) => {
+        view = next;
+        if (typeof next.note === "string") note = next.note;
+        render();
+      })
+      .catch((error: unknown) => {
+        note = error instanceof Error ? error.message : String(error);
+        render();
+      })
+      .finally(() => stopWatch());
   });
 }
 

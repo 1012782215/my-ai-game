@@ -22,7 +22,9 @@ CREATE TABLE IF NOT EXISTS worlds (
   skill_b_effect text NOT NULL DEFAULT '',
   skill_b_cost integer NOT NULL DEFAULT 0,
   charge_name text NOT NULL DEFAULT '',
-  balance_json text NOT NULL DEFAULT ''
+  balance_json text NOT NULL DEFAULT '',
+  palette_json text NOT NULL DEFAULT '',
+  goal_done text NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS regions (

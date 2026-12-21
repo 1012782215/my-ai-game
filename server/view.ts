@@ -3,12 +3,15 @@ import { all, get } from "./db.ts";
 import { readConfig } from "./config.ts";
 import { parseGrid } from "./mapgen.ts";
 import { effectiveMaxMp, hasItem, player, priceOf, recentLog, worldScaled, wornSkill, type Player } from "./util.ts";
+import { defaultPalette, paletteFromJson, type Palette } from "./palette.ts";
+import { currentPlayNote } from "./note.ts";
 
 export type Cell = { ch: string; kind: string; note: string };
 export type Action = { id: string; label: string };
 export type View = {
   screen: "title" | "play" | "error";
   error: string;
+  note: string;
   world: string;
   region: string;
   hp: number;
@@ -26,10 +29,12 @@ export type View = {
   worn: { hand: string; body: string; wear: string };
   canWear: boolean;
   quests: Array<{ id: string; line: string; status: string }>;
+  goal: string;
   talk: { name: string; shop: Array<{ id: string; name: string; price: number }>; memories: Array<{ id: string; text: string }> } | null;
   combat: { name: string; hp: number; max: number; mp: number; maxMp: number } | null;
   actions: Action[];
   settings: { baseUrl: string; model: string; hasKey: boolean; saveFile: string };
+  palette: Palette;
 };
 
 type Quest = {
@@ -57,8 +62,8 @@ export function buildView(): View {
     who.rx,
     who.ry,
   );
-  const world = get<{ name: string; width: number; height: number }>(
-    "SELECT name, width, height FROM worlds WHERE id = ?",
+  const world = get<{ name: string; width: number; height: number; palette_json: string }>(
+    "SELECT name, width, height, palette_json FROM worlds WHERE id = ?",
     who.world_id,
   );
   if (!region || !world) return empty;
@@ -73,6 +78,7 @@ export function buildView(): View {
   return {
     screen: "play",
     error: "",
+    note: currentPlayNote(),
     world: world.name,
     region: region.name,
     hp: who.hp,
@@ -102,10 +108,12 @@ export function buildView(): View {
     quests: quests
       .filter((quest) => quest.status !== "failed")
       .map((quest) => ({ id: quest.id, status: quest.status, line: questLine(quest) })),
+    goal: goalOf(who.world_id, quests),
     talk,
     combat,
     actions: actionsOf(who, scaled, focus, talk, combat, quests),
     settings,
+    palette: paletteFromJson(world.palette_json),
   };
 }
 
@@ -113,6 +121,7 @@ function blank(settings: View["settings"]): View {
   return {
     screen: "title",
     error: "",
+    note: currentPlayNote(),
     world: "",
     region: "",
     hp: 0,
@@ -130,11 +139,34 @@ function blank(settings: View["settings"]): View {
     worn: { hand: "", body: "", wear: "" },
     canWear: false,
     quests: [],
+    goal: "",
     talk: null,
     combat: null,
     actions: [],
     settings,
+    palette: defaultPalette(),
   };
+}
+
+function goalOf(worldId: string, quests: Quest[]): string {
+  const fallback = "打倒这一带最难对付的";
+  const bossQuest = quests.find((quest) => quest.template === "boss");
+  if (bossQuest?.status === "done") {
+    const done = get<{ goal_done: string }>("SELECT goal_done FROM worlds WHERE id = ?", worldId)?.goal_done?.trim();
+    return done || "大事已了结。";
+  }
+  if (bossQuest?.phrase) return bossQuest.phrase;
+  const thread = get<{ note: string; target_name: string }>(
+    "SELECT note, target_name FROM threads WHERE world_id = ? AND template = 'boss' LIMIT 1",
+    worldId,
+  );
+  if (!thread) return fallback;
+  try {
+    const note = JSON.parse(thread.note || "{}") as { line?: string };
+    return (note.line || thread.target_name || fallback).slice(0, 40);
+  } catch {
+    return thread.target_name || fallback;
+  }
 }
 
 function settingsOf(): View["settings"] {

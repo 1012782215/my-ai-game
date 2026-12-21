@@ -48,6 +48,8 @@ export function initDatabase(): boolean {
     ensureColumn("items", "affix_skill_cost", "ALTER TABLE items ADD COLUMN affix_skill_cost integer NOT NULL DEFAULT 0");
     ensureColumn("items", "price", "ALTER TABLE items ADD COLUMN price integer NOT NULL DEFAULT 0");
     ensureColumn("worlds", "balance_json", "ALTER TABLE worlds ADD COLUMN balance_json text NOT NULL DEFAULT ''");
+    ensureColumn("worlds", "palette_json", "ALTER TABLE worlds ADD COLUMN palette_json text NOT NULL DEFAULT ''");
+    ensureColumn("worlds", "goal_done", "ALTER TABLE worlds ADD COLUMN goal_done text NOT NULL DEFAULT ''");
     ensureColumn("worlds", "scaled", "ALTER TABLE worlds ADD COLUMN scaled integer NOT NULL DEFAULT 0");
     ensureColumn("worlds", "skill_a_name", "ALTER TABLE worlds ADD COLUMN skill_a_name text NOT NULL DEFAULT ''");
     ensureColumn("worlds", "skill_a_effect", "ALTER TABLE worlds ADD COLUMN skill_a_effect text NOT NULL DEFAULT ''");

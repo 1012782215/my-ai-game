@@ -5,7 +5,7 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --experimental-strip-types --test server/mapgen.test.ts server/tools/name.test.ts server/tools/bond.test.ts server/persona.test.ts server/smoke.test.ts"
+    "test": "node --experimental-strip-types --test server/mapgen.test.ts server/tools/name.test.ts server/tools/bond.test.ts server/persona.test.ts server/palette.test.ts server/llm.test.ts server/smoke.test.ts"
   },
   "devDependencies": {
     "@types/node": "^24.10.1",

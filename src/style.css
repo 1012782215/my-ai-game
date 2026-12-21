@@ -1,13 +1,22 @@
+:root {
+  --paper: #ffffff;
+  --ink: #000000;
+  --muted: #666666;
+  --quest: #000000;
+  --shop: #000000;
+  --foe: #000000;
+}
+
 body {
   margin: 0;
-  background: #fff;
-  color: #000;
-  font-family: "Times New Roman", Times, serif;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: "Songti SC", "Noto Serif SC", "Source Han Serif SC", SimSun, "Times New Roman", serif;
   font-size: 16px;
 }
 
 #column {
-  width: 700px;
+  width: min(700px, calc(100% - 32px));
   margin: 24px auto;
 }
 
@@ -28,53 +37,77 @@ h1 {
   display: inline-block;
   width: 96px;
   height: 10px;
-  border: 1px solid #000;
+  border: 1px solid var(--ink);
   vertical-align: middle;
   margin: 0 6px;
+  background: var(--paper);
 }
 
 .meter i {
   display: block;
   height: 100%;
-  background: #000;
+  background: var(--ink);
 }
 
 #log {
-  height: 220px;
+  height: 9.6em;
   overflow-y: auto;
-  border: 1px solid #000;
+  border: 1px solid var(--ink);
   padding: 8px;
   margin: 8px 0;
+  background: var(--paper);
 }
 
 #map,
 #atlas {
   font-family: "Courier New", Courier, monospace;
   font-size: 16px;
-  line-height: 1.15;
-  letter-spacing: 1px;
+  line-height: 1;
+  letter-spacing: 0;
   margin: 8px 0;
 }
 
+#map span,
+#atlas span {
+  display: inline-block;
+  width: 1ch;
+  text-align: center;
+}
+
 .floor,
-.fog {
-  color: #999;
+.fog,
+#atlas span.unseen {
+  color: var(--muted);
 }
 
-.fog {
-  color: #bbb;
-}
-
-.you,
 .npc,
-.shop,
-.quest,
 .prop,
-.mob,
-.boss,
 .exit,
-.block {
-  color: #000;
+.block,
+#atlas span.here {
+  color: var(--ink);
+  font-weight: bold;
+}
+
+.you {
+  background: var(--ink);
+  color: var(--paper);
+  font-weight: bold;
+}
+
+.quest {
+  color: var(--quest);
+  font-weight: bold;
+}
+
+.shop {
+  color: var(--shop);
+  font-weight: bold;
+}
+
+.mob,
+.boss {
+  color: var(--foe);
   font-weight: bold;
 }
 
@@ -84,31 +117,53 @@ h1 {
   margin: 8px 0;
 }
 
+#actions {
+  display: flex;
+  flex-wrap: wrap;
+}
+
 button,
 input,
 textarea,
 select {
-  font-family: "Times New Roman", Times, serif;
+  font-family: inherit;
   font-size: 16px;
-  background: #fff;
-  color: #000;
-  border: 1px solid #000;
+  background: var(--paper);
+  color: var(--ink);
+  border: 1px solid var(--ink);
   margin: 4px 4px 4px 0;
   padding: 4px 8px;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+button {
+  white-space: normal;
+  text-align: left;
+}
+
+button.on {
+  background: var(--ink);
+  color: var(--paper);
 }
 
 textarea {
   width: 100%;
   height: 96px;
-  box-sizing: border-box;
+}
+
+#say {
+  display: flex;
+  align-items: center;
+}
+
+#say input {
+  flex: 1;
+  min-width: 0;
 }
 
 #atlas span.here {
   font-weight: bold;
-}
-
-#atlas span.unseen {
-  color: #999;
 }
 
 .row {
