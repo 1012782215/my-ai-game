@@ -9,9 +9,16 @@ export type Palette = {
 
 const PAPER = "#ffffff";
 const INK = "#000000";
+const QUEST = "#8a5a00";
+const SHOP = "#1b6b3a";
+const FOE = "#a32020";
+
+const QUEST_FALLBACKS = ["#8a5a00", "#c9a227", "#5c3b00", "#e6c35c", "#3d4f00"];
+const SHOP_FALLBACKS = ["#1b6b3a", "#0d4a28", "#3d9a5f", "#145c4a", "#7dcea0"];
+const FOE_FALLBACKS = ["#a32020", "#7a1212", "#d14b4b", "#8b1e4a", "#e08080"];
 
 export function defaultPalette(): Palette {
-  return { paper: PAPER, ink: INK, muted: "#666666", quest: INK, shop: INK, foe: INK };
+  return { paper: PAPER, ink: INK, muted: "#666666", quest: QUEST, shop: SHOP, foe: FOE };
 }
 
 export function settlePalette(raw: unknown): Palette {
@@ -23,14 +30,11 @@ export function settlePalette(raw: unknown): Palette {
   let ink = givenInk;
   if (contrast(ink, paper) < 4.5) ink = fartherInk(paper);
   if (ink === paper || contrast(ink, paper) < 4.5) return fallback;
-  return {
-    paper,
-    ink,
-    muted: onPaper(row.muted, paper, ink),
-    quest: onPaper(row.quest, paper, ink),
-    shop: onPaper(row.shop, paper, ink),
-    foe: onPaper(row.foe, paper, ink),
-  };
+  const muted = onPaper(row.muted, paper, ink);
+  const quest = distinct(row.quest, paper, ink, QUEST_FALLBACKS, [muted]);
+  const shop = distinct(row.shop, paper, ink, SHOP_FALLBACKS, [muted, quest]);
+  const foe = distinct(row.foe, paper, ink, FOE_FALLBACKS, [muted, quest, shop]);
+  return { paper, ink, muted, quest, shop, foe };
 }
 
 export function paletteFromJson(raw: string | null | undefined): Palette {
@@ -42,14 +46,7 @@ export function paletteFromJson(raw: string | null | undefined): Palette {
     const paper = readHex(row.paper);
     const ink = readHex(row.ink);
     if (!paper || !ink || ink === paper) return defaultPalette();
-    return {
-      paper,
-      ink,
-      muted: readHex(row.muted) ?? ink,
-      quest: readHex(row.quest) ?? ink,
-      shop: readHex(row.shop) ?? ink,
-      foe: readHex(row.foe) ?? ink,
-    };
+    return settlePalette(row);
   } catch {
     return defaultPalette();
   }
@@ -59,6 +56,37 @@ function onPaper(value: unknown, paper: string, ink: string): string {
   const color = readHex(value);
   if (!color || color === paper || contrast(color, paper) < 3) return ink;
   return color;
+}
+
+function distinct(value: unknown, paper: string, ink: string, fallbacks: string[], others: string[]): string {
+  const given = readHex(value);
+  if (given && usable(given, paper, ink, others)) return given;
+  for (const color of fallbacks) {
+    if (usable(color, paper, ink, others)) return color;
+  }
+  return fartherInk(paper) === ink ? fallbacks[0] ?? ink : ink;
+}
+
+function usable(color: string, paper: string, ink: string, others: string[]): boolean {
+  if (color === paper || contrast(color, paper) < 3) return false;
+  if (tooClose(color, ink)) return false;
+  return others.every((other) => !tooClose(color, other));
+}
+
+function tooClose(a: string, b: string): boolean {
+  if (a === b) return true;
+  return dist(a, b) < 70;
+}
+
+function dist(a: string, b: string): number {
+  const left = rgb(a);
+  const right = rgb(b);
+  return Math.hypot(left.r - right.r, left.g - right.g, left.b - right.b);
+}
+
+function rgb(hex: string): { r: number; g: number; b: number } {
+  const n = Number.parseInt(hex.slice(1), 16);
+  return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
 }
 
 function fartherInk(paper: string): string {

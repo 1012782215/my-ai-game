@@ -11,3 +11,15 @@ export function clearPlayNote(): void {
 export function currentPlayNote(): string {
   return playNote;
 }
+
+let arriveNote = "";
+
+export function setArrive(line: string): void {
+  arriveNote = line;
+}
+
+export function takeArrive(): string {
+  const line = arriveNote;
+  arriveNote = "";
+  return line;
+}

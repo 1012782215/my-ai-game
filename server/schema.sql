@@ -24,7 +24,12 @@ CREATE TABLE IF NOT EXISTS worlds (
   charge_name text NOT NULL DEFAULT '',
   balance_json text NOT NULL DEFAULT '',
   palette_json text NOT NULL DEFAULT '',
-  goal_done text NOT NULL DEFAULT ''
+  goal_done text NOT NULL DEFAULT '',
+  guide_id text NOT NULL DEFAULT '',
+  hero_name text NOT NULL DEFAULT '',
+  final_key_id text NOT NULL DEFAULT '',
+  main_hold integer NOT NULL DEFAULT 0,
+  guide_quest text NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS regions (
@@ -42,6 +47,7 @@ CREATE TABLE IF NOT EXISTS regions (
   mask text NOT NULL DEFAULT '',
   generated integer NOT NULL DEFAULT 0,
   boss_home integer NOT NULL DEFAULT 0,
+  boss_role text NOT NULL DEFAULT '',
   UNIQUE (world_id, x, y)
 );
 
@@ -172,7 +178,8 @@ CREATE TABLE IF NOT EXISTS monsters (
   skill_b_cost integer NOT NULL DEFAULT 0,
   charge_name text NOT NULL DEFAULT '',
   temperament text NOT NULL DEFAULT '',
-  kind_id text NOT NULL DEFAULT ''
+  kind_id text NOT NULL DEFAULT '',
+  final_boss integer NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS monster_kinds (
@@ -209,7 +216,15 @@ CREATE TABLE IF NOT EXISTS quests (
   reward_gold integer NOT NULL DEFAULT 0,
   reward_item text,
   phrase text NOT NULL DEFAULT '',
-  allow_betray integer NOT NULL DEFAULT 0
+  say text NOT NULL DEFAULT '',
+  brief text NOT NULL DEFAULT '',
+  allow_betray integer NOT NULL DEFAULT 0,
+  chain_id text NOT NULL DEFAULT '',
+  chain_step integer NOT NULL DEFAULT 0,
+  chain_kind text NOT NULL DEFAULT '',
+  world_id text NOT NULL DEFAULT '',
+  edge text NOT NULL DEFAULT '',
+  gives_key integer NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS deeds (
@@ -229,6 +244,34 @@ CREATE TABLE IF NOT EXISTS seams (
   a_edge text NOT NULL,
   b_world text NOT NULL,
   b_edge text NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chains (
+  id text PRIMARY KEY,
+  world_id text NOT NULL,
+  kind text NOT NULL,
+  length integer NOT NULL,
+  edge text NOT NULL DEFAULT '',
+  dest_world text NOT NULL DEFAULT '',
+  done integer NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS chain_steps (
+  id text PRIMARY KEY,
+  chain_id text NOT NULL,
+  world_id text NOT NULL,
+  step integer NOT NULL,
+  template text NOT NULL,
+  giver_id text NOT NULL DEFAULT '',
+  giver_x integer NOT NULL DEFAULT 0,
+  giver_y integer NOT NULL DEFAULT 0,
+  at_x integer NOT NULL DEFAULT 0,
+  at_y integer NOT NULL DEFAULT 0,
+  reserved_npc text NOT NULL DEFAULT '',
+  target_name text NOT NULL DEFAULT '',
+  target_ref text NOT NULL DEFAULT '',
+  note text NOT NULL DEFAULT '',
+  offered integer NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS threads (
@@ -303,5 +346,10 @@ CREATE TABLE IF NOT EXISTS player (
   worn_weapon text NOT NULL DEFAULT '',
   worn_armor text NOT NULL DEFAULT '',
   worn_trinket text NOT NULL DEFAULT '',
-  last_fight text NOT NULL DEFAULT ''
+  last_fight text NOT NULL DEFAULT '',
+  name text NOT NULL DEFAULT '',
+  hints text NOT NULL DEFAULT '[]',
+  hints_on integer NOT NULL DEFAULT 1,
+  opened integer NOT NULL DEFAULT 0,
+  saved_step integer NOT NULL DEFAULT 0
 );

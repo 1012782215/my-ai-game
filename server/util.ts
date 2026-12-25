@@ -45,6 +45,11 @@ export type Player = {
   worn_armor: string;
   worn_trinket: string;
   last_fight: string;
+  name: string;
+  hints: string;
+  hints_on: number;
+  opened: number;
+  saved_step: number;
 };
 
 export type Gear = {

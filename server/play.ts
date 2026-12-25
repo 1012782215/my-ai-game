@@ -2,7 +2,10 @@ import { SKILLS } from "./skills.ts";
 import { completeJsonSoft, isLlmHardError, llmReady } from "./llm.ts";
 import { all, get, run } from "./db.ts";
 import { createWorld, dropWorld, generateRegion, mintRare, placePlayer } from "./worldgen.ts";
-import { clearPlayNote, setPlayNote } from "./note.ts";
+import { liveBrief, questSay, type QuestRow } from "./quest.ts";
+import { advanceChain, bindCrossWorld, bindDestSteps, offerChainQuests, pulseSave, reviveQuestTargets, reviveRegion, settleCrossWalk } from "./chain.ts";
+import { withDismissed } from "./hints.ts";
+import { clearPlayNote, setArrive, setPlayNote } from "./note.ts";
 import { modelStats } from "./progress.ts";
 import { readRelations } from "./persona.ts";
 import {
@@ -87,6 +90,7 @@ type Mob = {
   dead_until_step: number | null;
   key_dropped: number;
   boss: number;
+  final_boss: number;
   mp: number;
   max_mp: number;
   skill_a_name: string;
@@ -100,20 +104,7 @@ type Mob = {
   x: number;
   y: number;
 };
-type Quest = {
-  id: string;
-  giver_id: string;
-  template: string;
-  target_ref: string;
-  target_name: string;
-  count_need: number;
-  count_have: number;
-  status: string;
-  reward_gold: number;
-  reward_item: string | null;
-  phrase: string;
-  allow_betray: number;
-};
+type Quest = QuestRow;
 
 const STEP: Record<string, [number, number, Edge]> = {
   n: [0, -1, "N"],
@@ -130,6 +121,7 @@ export async function startGame(pitch: string): Promise<void> {
     worldId = await createWorld(pitch.trim() || "一片还能走路的地方");
     await placePlayer(worldId, who);
     await arrived();
+    await beginOpening(worldId);
     const stats = modelStats();
     if (llmReady() && stats.no > 0) {
       setPlayNote("有些名字是离线拼的，想更贴开局那段话，可在设置里改配置后另开一局。");
@@ -148,6 +140,94 @@ export async function startGame(pitch: string): Promise<void> {
   }
 }
 
+async function beginOpening(worldId: string): Promise<void> {
+  const world = get<{ parent_note: string; guide_id: string; pitch: string; tone: string; truths: string; name: string; hero_name: string }>(
+    "SELECT parent_note, guide_id, pitch, tone, truths, name, hero_name FROM worlds WHERE id = ?",
+    worldId,
+  );
+  if (!world || world.parent_note) return;
+  const guide = world.guide_id ? get<Npc>("SELECT * FROM npcs WHERE id = ?", world.guide_id) : undefined;
+  const who = player();
+  if (!guide || !who) return;
+  const relation = relationOf(worldId);
+  writeGuideBond(guide, relation);
+  const lines = await openingLines(worldId, world, guide, who.name || world.hero_name, relation);
+  run("UPDATE player SET mode = 'talk', focus_id = ?, opened = 1 WHERE id = 1", guide.id);
+  for (const line of lines) journal(line, who.steps);
+}
+
+function relationOf(worldId: string): string {
+  const kinds = ["亲戚", "朋友", "师傅", "上级"];
+  return kinds[hashSeed(worldId) % kinds.length] ?? "朋友";
+}
+
+function writeGuideBond(guide: Npc, relation: string): void {
+  run(
+    "INSERT INTO npc_memories (id, npc_id, text, step) VALUES (?, ?, ?, ?)",
+    nid(),
+    guide.id,
+    `我是对方的${relation}。`.slice(0, 80),
+    player()?.steps ?? 0,
+  );
+}
+
+async function openingLines(
+  worldId: string,
+  world: { pitch: string; tone: string; truths: string; name: string },
+  guide: Npc,
+  hero: string,
+  relation: string,
+): Promise<string[]> {
+  const identity = identityFromPitch(world.pitch) || "刚到这里的人";
+  const truths = truthsOf(world.truths);
+  const first = get<QuestRow>(
+    "SELECT * FROM quests WHERE chain_kind = 'main' AND chain_step = 1 AND world_id = ? LIMIT 1",
+    worldId,
+  );
+  const hook = first ? liveBrief(first) : "先在这里站稳，再往外走。";
+  const fallback = [
+    `${guide.name}：${hero ? `${hero}，` : ""}你是${identity}。`,
+    `${guide.name}：我是你的${relation}。`,
+    `${guide.name}：近来${truths[0] || "路上不太平"}。`,
+    `${guide.name}：${hook}你要是愿意，先去办这一件，回来找我。`,
+  ];
+  const data = await completeJsonSoft(
+    "用这个人的口气写四句见面的话，顺序固定：先说对方是谁，再说你们的关系，再说近来发生的一件已经成立的事，最后才递出眼前要办的第一步。可以叫对方的称呼。不要替对方答应，不要发东西，不要新编人名地名，不要一上来就叫人去打倒最难对付的。只返回 JSON：{\"lines\":[\"\",\"\",\"\",\"\"]}。",
+    `世界：${world.name}\n开局话：${world.pitch}\n调子：${world.tone}\n已经成立：${truths.join("；") || "没有"}\n说话的人：${guide.name}，${guide.role}\n对方称呼：${hero || "你"}\n对方身份：${identity}\n关系：${relation}\n第一步：${hook}\n底稿：${fallback.join(" / ")}`,
+  );
+  const raw = data && typeof data === "object" && Array.isArray((data as { lines?: unknown }).lines) ? (data as { lines: unknown[] }).lines : [];
+  const lines = raw.map((line) => text(line, "")).filter(Boolean).slice(0, 4);
+  const used = lines.length === 4 ? lines : fallback.map((line) => line.replace(`${guide.name}：`, ""));
+  return used.map((line) => `${guide.name}：${line.replace(new RegExp(`^${guide.name}：`), "").slice(0, 80)}`);
+}
+
+function identityFromPitch(pitch: string): string {
+  const match = pitch.match(/(?:我是|身为|作为)([^，。！？、\s]{1,8})/);
+  const word = match?.[1]?.trim() ?? "";
+  if (!word || /[0-9]/.test(word)) return "";
+  return word;
+}
+
+function truthsOf(raw: string): string[] {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) return parsed.map((item) => text(item, "")).filter(Boolean);
+  } catch {
+    return [];
+  }
+  return [];
+}
+
+function dismissHint(id: string): void {
+  const who = player();
+  if (!who) return;
+  run("UPDATE player SET hints = ? WHERE id = 1", withDismissed(who, id));
+}
+
+function resetHints(): void {
+  run("UPDATE player SET hints = '[]', hints_on = 1 WHERE id = 1");
+}
+
 // 走路只认四向。走出小地图换区域，走出世界边缘才开新世界或沿旧缝回去。
 export async function move(dir: string): Promise<void> {
   const who = mustPlayer();
@@ -161,7 +241,6 @@ export async function move(dir: string): Promise<void> {
   const region = here();
   const world = worldOf(who.world_id!);
   if (!region || !world) return;
-  tickMonsters(region.id, who.steps, who.x, who.y);
   const nx = who.x + step[0];
   const ny = who.y + step[1];
   const tiles = parseGrid(region.tiles);
@@ -175,6 +254,10 @@ export async function move(dir: string): Promise<void> {
   }
   const mob = monsterAt(region.id, nx, ny, who.steps);
   if (mob) {
+    if (mob.final_boss && !hasFinalKey(who.world_id)) {
+      journal("这间屋子锁着。要先拿到钥匙。", who.steps);
+      return;
+    }
     if (worldScaled(who.world_id)) {
       const max = effectiveMaxMp({ ...who, max_mp: who.max_mp > 0 ? who.max_mp : 100 });
       run("UPDATE player SET mode = 'combat', focus_id = ?, mp = ?, last_fight = '' WHERE id = 1", mob.id, max);
@@ -252,6 +335,8 @@ export async function act(action: string): Promise<void> {
   if (action.startsWith("turnin:")) return await turnIn(action.slice(7));
   if (action.startsWith("betray:")) return betray(action.slice(7));
   if (action.startsWith("forget:")) forget(action.slice(7));
+  if (action.startsWith("hint:")) return dismissHint(action.slice(5));
+  if (action === "hints:reset") return resetHints();
 }
 
 async function leave(edge: Edge): Promise<void> {
@@ -280,7 +365,15 @@ async function leave(edge: Edge): Promise<void> {
     }
     throw error;
   }
+  const dest = get<{ name: string; generated: number }>(
+    "SELECT name, generated FROM regions WHERE world_id = ? AND x = ? AND y = ?",
+    world.id,
+    nx,
+    ny,
+  );
   await land(world.id, nx, ny, oppositeEdge(edge), edge === "E" || edge === "W" ? who.y : who.x, region.local_w, region.local_h);
+  const arrivedName = get<{ name: string }>("SELECT name FROM regions WHERE world_id = ? AND x = ? AND y = ?", world.id, nx, ny)?.name;
+  setArrive(arrivedName ? `走进${arrivedName}` : dest?.name ? `走进${dest.name}` : "走进旁边那一格");
   clearPlayNote();
 }
 
@@ -312,10 +405,14 @@ async function cross(edge: Edge, who: Player, world: World, region: Region): Pro
     if (!dest) return;
     const rx = landEdge === "W" ? 0 : landEdge === "E" ? dest.width - 1 : mapRow(who.rx, world.width, dest.width);
     const ry = landEdge === "N" ? 0 : landEdge === "S" ? dest.height - 1 : mapRow(who.ry, world.height, dest.height);
+    bindCrossWorld(world.id, edge, destId, created);
     await generateRegion(destId, rx, ry);
+    bindDestSteps(destId, { x: rx, y: ry });
     run("UPDATE worlds SET sighting = ? WHERE id = ?", `${region.name}：${sightOf(region.id)}`.slice(0, 120), world.id);
     journal(`你走出了${world.name}。`, who.steps);
     await land(destId, rx, ry, landEdge, edge === "E" || edge === "W" ? who.y : who.x, region.local_w, region.local_h);
+    settleCrossWalk(world.id, edge);
+    setArrive(created ? "从边境到了另一片地方" : `走进${worldOf(destId)?.name || "另一片地方"}`);
     await mark("cross");
     clearPlayNote();
   } catch (error) {
@@ -354,6 +451,9 @@ async function arrived(): Promise<void> {
   const who = player();
   if (!region || !who) return;
   reveal();
+  reviveRegion(region.id);
+  reviveQuestTargets();
+  pulseSave();
   const been = get<{ id: string }>("SELECT id FROM region_events WHERE region_id = ? AND text LIKE '你到了%' LIMIT 1", region.id);
   if (!been) {
     event(region.id, `你到了${region.name}。`);
@@ -362,6 +462,7 @@ async function arrived(): Promise<void> {
   hear(region);
   applyRules(region.id, who.rx, who.ry);
   progressVisit(region.id);
+  if (who.world_id) offerChainQuests(who.world_id, region);
 }
 
 async function touchProp(prop: Prop, who: Player): Promise<boolean> {
@@ -797,15 +898,7 @@ async function flee(): Promise<void> {
 
 async function defeat(mob: Mob, who: Player): Promise<void> {
   const region = here();
-  if (mob.boss) {
-    run("UPDATE monsters SET hp = 0 WHERE id = ?", mob.id);
-  } else {
-    run(
-      "UPDATE monsters SET hp = 0, dead_until_step = ? WHERE id = ?",
-      who.steps + mob.respawn_steps,
-      mob.id,
-    );
-  }
+  run("UPDATE monsters SET hp = 0 WHERE id = ?", mob.id);
   const gold = mob.gold_min + Math.floor(Math.random() * Math.max(1, mob.gold_max - mob.gold_min + 1));
   run("UPDATE player SET gold = gold + ?, mode = 'explore', focus_id = NULL WHERE id = 1", gold);
   journal(`你拿到${gold}钱。`, who.steps);
@@ -920,6 +1013,7 @@ async function buy(itemId: string): Promise<void> {
   run("UPDATE player SET gold = gold - ? WHERE id = 1", price);
   giveItem(item.id);
   journal(`你买下${item.name}。`, who.steps);
+  pulseSave();
   if (npc.stock_hold) repriceShelf(npc, player()?.gold ?? 0, worldScaled(who.world_id));
   await mark("shop");
 }
@@ -1007,8 +1101,11 @@ async function acceptQuest(id: string): Promise<void> {
   const quest = get<Quest>("SELECT * FROM quests WHERE id = ?", id);
   if (!who || !quest || quest.status !== "offered" || quest.giver_id !== who.focus_id) return;
   run("UPDATE quests SET status = 'active' WHERE id = ?", id);
-  journal(quest.phrase || "你答应了。", who.steps);
-  event(here()?.id, `你答应了${quest.phrase || quest.target_name}。`);
+  reviveQuestTargets();
+  const next = get<Quest>("SELECT * FROM quests WHERE id = ?", id);
+  const brief = next ? liveBrief(next) : "你答应了。";
+  journal(brief, who.steps);
+  event(here()?.id, `你答应了。${brief}`);
   progressVisit(here()?.id ?? "");
   await mark("quest");
 }
@@ -1027,10 +1124,13 @@ async function turnIn(id: string): Promise<void> {
   }
   run("UPDATE quests SET status = 'done', count_have = count_need WHERE id = ?", id);
   run("UPDATE player SET gold = gold + ? WHERE id = 1", quest.reward_gold);
-  const reward = quest.reward_item
-    ? get<{ name: string }>("SELECT name FROM items WHERE id = ?", quest.reward_item)
-    : undefined;
-  if (quest.reward_item && reward?.name) giveItem(quest.reward_item);
+  let rewardId = quest.reward_item;
+  if (quest.template === "boss" && who.world_id && !rewardId) {
+    rewardId = (await mintRare(who.world_id, "quest")) || null;
+    if (rewardId) run("UPDATE quests SET reward_item = ? WHERE id = ?", rewardId, id);
+  }
+  const reward = rewardId ? get<{ name: string }>("SELECT name FROM items WHERE id = ?", rewardId) : undefined;
+  if (rewardId && reward?.name) giveItem(rewardId);
   noteDeed("quest_done", quest.id, who);
   journal(
     reward?.name ? `事情办完了，你拿到${quest.reward_gold}钱，还有${reward.name}。` : `事情办完了，你拿到${quest.reward_gold}钱。`,
@@ -1039,8 +1139,20 @@ async function turnIn(id: string): Promise<void> {
   const npc = who.focus_id ? get<Npc>("SELECT * FROM npcs WHERE id = ?", who.focus_id) : undefined;
   const said = npc ? await doneLine(npc, quest, who.world_id) : "事情办完了。";
   if (npc) journal(`${npc.name}：${said}`, who.steps);
-  if (quest.template === "boss" && who.world_id) {
-    const wrap = await wrapGoalDone(quest, who.world_id, npc);
+  const done = get<Quest>("SELECT * FROM quests WHERE id = ?", id) ?? quest;
+  advanceChain(done);
+  const region = here();
+  if (who.world_id && region) offerChainQuests(who.world_id, region);
+  pulseSave();
+  if (done.template === "boss" && done.chain_kind === "main" && who.world_id) {
+    const chain = get<{ length: number }>("SELECT length FROM chains WHERE id = ?", done.chain_id);
+    if (chain && (done.chain_step ?? 0) >= chain.length) {
+      const wrap = await wrapGoalDone(done, who.world_id, npc);
+      run("UPDATE worlds SET goal_done = ? WHERE id = ?", wrap, who.world_id);
+      journal(wrap, who.steps);
+    }
+  } else if (done.template === "boss" && !done.chain_id && who.world_id) {
+    const wrap = await wrapGoalDone(done, who.world_id, npc);
     run("UPDATE worlds SET goal_done = ? WHERE id = ?", wrap, who.world_id);
     journal(wrap, who.steps);
   }
@@ -1051,7 +1163,7 @@ async function doneLine(npc: Npc, quest: Quest, worldId: string | null): Promise
   const tone = worldTone(worldId);
   const data = await completeJsonSoft(
     "用这个人的口气说一句，这件事办完了。要贴合人设和这片地方的调子。不要再给东西，不要再派新任务，不要新编人名地名。只返回 JSON：{\"say\":\"\"}。",
-    `${tone}\n说话的人：${npc.name}，${npc.role}。口气：${npc.voice}。在意：${npc.cares}。\n这件事：${quest.phrase || quest.target_name}\n外貌：${seenLine(npc) || "平常"}`,
+    `${tone}\n说话的人：${npc.name}，${npc.role}。口气：${npc.voice}。在意：${npc.cares}。\n这件事：${questSay(quest)}\n外貌：${seenLine(npc) || "平常"}`,
   );
   const say = data && typeof data === "object" ? text((data as { say?: unknown }).say, "") : "";
   if (!say || /给你|获得|新任务|任务完成/.test(say)) return "事情办完了。";
@@ -1063,7 +1175,7 @@ async function wrapGoalDone(quest: Quest, worldId: string, npc?: Npc): Promise<s
   const tone = worldTone(worldId);
   const data = await completeJsonSoft(
     "用旁白写一句短话，说明这片地方的大事已经了结。要贴合调子和这件事的说法。不要发奖励，不要新编人名地名。只返回 JSON：{\"line\":\"\"}。",
-    `${tone}\n大事：${quest.phrase || quest.target_name}\n交差的人：${npc ? `${npc.name}，${npc.role}` : "有人"}`,
+    `${tone}\n大事：${liveBrief(quest)}\n交差的人：${npc ? `${npc.name}，${npc.role}` : "有人"}`,
   );
   const line = data && typeof data === "object" ? text((data as { line?: unknown }).line, "") : "";
   if (!line || /给你|获得|新任务|任务完成/.test(line)) return fallback;
@@ -1329,14 +1441,8 @@ function progressVisit(regionId: string): void {
   for (const quest of quests) {
     if (quest.count_have >= quest.count_need) continue;
     bumpQuest(quest);
-    const line = quest.phrase
-      ? place
-        ? `${quest.phrase}——你到了${place}。`
-        : `${quest.phrase}——你到了。`
-      : place
-        ? `你到了${place}。`
-        : "你到了要去的地方。";
-    journal(line, player()?.steps ?? 0);
+    const fresh = get<Quest>("SELECT * FROM quests WHERE id = ?", quest.id) ?? quest;
+    journal(liveBrief(fresh), player()?.steps ?? 0);
   }
 }
 
@@ -1379,15 +1485,10 @@ function reveal(): void {
   run("UPDATE regions SET mask = ? WHERE id = ?", stringifyGrid(mask), region.id);
 }
 
-function tickMonsters(regionId: string, steps: number, x: number, y: number): void {
-  run(
-    `UPDATE monsters SET hp = max_hp, dead_until_step = NULL
-     WHERE region_id = ? AND boss = 0 AND dead_until_step IS NOT NULL AND dead_until_step <= ? AND NOT (x = ? AND y = ?)`,
-    regionId,
-    steps,
-    x,
-    y,
-  );
+function hasFinalKey(worldId: string | null): boolean {
+  if (!worldId) return false;
+  const keyId = get<{ final_key_id: string }>("SELECT final_key_id FROM worlds WHERE id = ?", worldId)?.final_key_id ?? "";
+  return Boolean(keyId) && hasItem(keyId);
 }
 
 function freeEdge(regionId: string, tiles: string[][], edge: Edge, prefer: number, steps: number): [number, number] {
@@ -1462,11 +1563,11 @@ function borderNote(world: World, edge: Edge): string {
     `SELECT name, sighting FROM regions WHERE world_id = ? AND ${where}`,
     ...(edge === "W" || edge === "N" ? [world.id] : [world.id, arg]),
   );
-  const quests = all<{ phrase: string }>("SELECT phrase FROM quests WHERE status IN ('offered', 'active') AND phrase != ''");
+  const quests = all<Quest>("SELECT * FROM quests WHERE status IN ('offered', 'active')");
   return [
     `从「${world.name}」过来。`,
     ...rows.map((row) => `${row.name}：${row.sighting || "还没有见闻"}`),
-    ...quests.map((quest) => `未了：${quest.phrase}`),
+    ...quests.map((quest) => `未了：${liveBrief(quest)}`),
   ].join("\n");
 }
 

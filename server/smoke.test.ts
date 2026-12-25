@@ -6,8 +6,10 @@ import test from "node:test";
 import { closeDatabase, initDatabase } from "./db.ts";
 import { all, get, run } from "./db.ts";
 import { act, move, startGame } from "./play.ts";
+import { generateRegion } from "./worldgen.ts";
 import { llmReady } from "./llm.ts";
 import { player, quotePrice, shelfFloor } from "./util.ts";
+import { buildView } from "./view.ts";
 
 test("shop prices follow the purse and stay above zero", () => {
   assert.equal(quotePrice(shelfFloor("weapon", 0, true), 0, true), 80);
@@ -27,6 +29,15 @@ test("an offline world can be entered and walked", async () => {
   await startGame("盐与灯塔的海边");
   const who = player();
   assert.ok(who?.world_id);
+  assert.ok(who?.name);
+  assert.equal(who?.mode, "talk");
+  const startView = buildView();
+  assert.equal(startView.hint, null);
+  assert.ok(startView.talk);
+  assert.ok(startView.quests.every((quest) => quest.brief && quest.say));
+  assert.ok(!startView.map.flat().some((cell) => cell.ch === "!" || cell.ch === "?" || cell.ch === "i"));
+  const guide = get<{ guide_id: string }>("SELECT guide_id FROM worlds WHERE id = ?", who?.world_id);
+  assert.ok(guide?.guide_id);
   const names = all<{ name: string }>("SELECT name FROM regions WHERE world_id = ?", who?.world_id).map((row) => row.name);
   assert.ok(names.length > 0);
   const here = get<{ name: string; generated: number }>(
@@ -42,7 +53,7 @@ test("an offline world can be entered and walked", async () => {
     "SELECT biome, boss_home FROM regions WHERE world_id = ? AND boss_home = 1",
     who?.world_id,
   );
-  assert.ok(homes.length >= 1 && homes.length <= 5);
+  assert.ok(homes.length >= 3 && homes.length <= 5);
   const biomes = new Set(homes.map((row) => row.biome));
   if (homes.length >= 3) {
     assert.ok(biomes.has("town") && biomes.has("village") && biomes.has("wild"));
@@ -84,6 +95,15 @@ test("an offline world can be entered and walked", async () => {
   }
   assert.ok(who?.skill_a_name && who.skill_b_name && who.charge_name);
   assert.notEqual(who?.skill_a_effect, who?.skill_b_effect);
+  const startKinds = all<{ size: string }>("SELECT size FROM monster_kinds WHERE world_id = ?", who?.world_id);
+  if (!startKinds.length) {
+    const wild = get<{ x: number; y: number }>(
+      "SELECT x, y FROM regions WHERE world_id = ? AND biome != 'town' AND generated = 0 ORDER BY y, x LIMIT 1",
+      who?.world_id,
+    );
+    assert.ok(wild);
+    await generateRegion(who?.world_id ?? "", wild?.x ?? 0, wild?.y ?? 0);
+  }
   const kinds = all<{ size: string; name: string }>("SELECT size, name FROM monster_kinds WHERE world_id = ?", who?.world_id);
   assert.equal(kinds.filter((row) => row.size === "normal").length, 3);
   assert.equal(kinds.filter((row) => row.size === "large").length, 1);
@@ -108,11 +128,49 @@ test("an offline world can be entered and walked", async () => {
   );
   assert.ok(rare?.affix_name);
   assert.ok(rare?.affix === "skill" || rare?.affix === "curse" || rare?.affix === "steady");
-  const hard = get<{ target_name: string }>(
-    "SELECT target_name FROM threads WHERE world_id = ? AND template = 'boss'",
+  const roles = all<{ boss_role: string }>(
+    "SELECT boss_role FROM regions WHERE world_id = ? AND boss_home = 1",
     who?.world_id,
   );
-  assert.ok(hard?.target_name);
+  const mainRoles = roles.filter((row) => row.boss_role === "main" || row.boss_role === "final");
+  const sideRoles = roles.filter((row) => row.boss_role === "side");
+  assert.equal(roles.filter((row) => row.boss_role === "final").length, 1);
+  if (homes.length === 3) {
+    assert.equal(mainRoles.length, 2);
+    assert.equal(sideRoles.length, 1);
+  } else {
+    assert.equal(mainRoles.length, 3);
+    assert.equal(sideRoles.length, homes.length - 3);
+  }
+  const mainChain = get<{ length: number }>("SELECT length FROM chains WHERE world_id = ? AND kind = 'main'", who?.world_id);
+  assert.ok(mainChain && (mainChain.length === 12 || mainChain.length === 16));
+  const sideChains = all<{ length: number }>("SELECT length FROM chains WHERE world_id = ? AND kind = 'side'", who?.world_id);
+  assert.equal(sideChains.length, sideRoles.length);
+  assert.ok(sideChains.every((row) => row.length < (mainChain?.length ?? 0) && row.length >= 4));
+  const crossChains = all<{ id: string }>("SELECT id FROM chains WHERE world_id = ? AND kind = 'cross'", who?.world_id);
+  assert.ok(crossChains.length >= 2 && crossChains.length <= 4);
+  const keys = all<{ id: string }>("SELECT id FROM items WHERE world_id = ? AND kind = 'key'", who?.world_id);
+  assert.ok(keys.length >= 3);
+  const finalKey = get<{ final_key_id: string }>("SELECT final_key_id FROM worlds WHERE id = ?", who?.world_id);
+  assert.ok(finalKey?.final_key_id);
+  const questRare = get<{ id: string }>("SELECT id FROM items WHERE world_id = ? AND note = 'rare-quest'", who?.world_id);
+  assert.equal(questRare, undefined);
+  const firstMain = get<{ status: string; say: string; brief: string; giver_id: string; template: string }>(
+    "SELECT status, say, brief, giver_id, template FROM quests WHERE chain_kind = 'main' AND chain_step = 1",
+  );
+  assert.equal(firstMain?.status, "offered");
+  assert.equal(firstMain?.giver_id, guide?.guide_id);
+  assert.notEqual(firstMain?.template, "boss");
+  assert.ok(firstMain?.say);
+  assert.ok(firstMain?.brief);
+  assert.equal(get<{ id: string }>("SELECT id FROM quests WHERE template = 'boss' AND chain_kind = 'main' AND chain_step = 1"), undefined);
+  assert.equal(startView.quests.length, 1);
+  assert.ok(startView.atlasRim);
+  const deliver = get<{ target_ref: string }>(
+    "SELECT target_ref FROM chain_steps WHERE world_id = ? AND template = 'deliver' LIMIT 1",
+    who?.world_id,
+  );
+  assert.ok(deliver?.target_ref);
   const shopNpc = get<{ id: string; stock: string }>(
     `SELECT npcs.id AS id, npcs.stock AS stock
      FROM npcs JOIN regions ON regions.id = npcs.region_id

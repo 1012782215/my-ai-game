@@ -2,9 +2,9 @@
   --paper: #ffffff;
   --ink: #000000;
   --muted: #666666;
-  --quest: #000000;
-  --shop: #000000;
-  --foe: #000000;
+  --quest: #8a5a00;
+  --shop: #1b6b3a;
+  --foe: #a32020;
 }
 
 body {
@@ -166,6 +166,33 @@ textarea {
   font-weight: bold;
 }
 
+#atlas span.quest {
+  color: var(--quest);
+  font-weight: bold;
+}
+
+#atlas span.rim {
+  color: var(--ink);
+  width: auto;
+}
+
+#atlas span.rim.quest {
+  color: var(--quest);
+  font-weight: bold;
+}
+
 .row {
   margin: 4px 0;
+}
+
+.say,
+#map-line,
+#tip {
+  margin: 4px 0;
+  color: var(--muted);
+}
+
+#tip {
+  border: 1px solid var(--ink);
+  padding: 8px;
 }

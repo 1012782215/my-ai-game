@@ -1,5 +1,5 @@
 import { SKILLS } from "./skills.ts";
-import { completeJson } from "./llm.ts";
+import { completeJson, completeJsonSoft } from "./llm.ts";
 import { all, get, run } from "./db.ts";
 import {
   blankMask,
@@ -10,9 +10,12 @@ import {
   layBiomes,
   localSize,
   mulberry32,
+  parseGrid,
   stringifyGrid,
   type Biome,
 } from "./mapgen.ts";
+import { draftReward, draftSay, liveBrief, type QuestRow } from "./quest.ts";
+import { assignBossRoles, bindDestSteps, bossCountFor, planChains } from "./chain.ts";
 import { BOSS_STATS, effectCost, effectHint, isEffect, LARGE_KIND, NORMAL_KINDS, offlineEffects, type Effect } from "./moves.ts";
 import { fixedRated, packFrom, ratePack, type Rated } from "./tools/balance.ts";
 import { journal, nid, player, quotePrice, shelfFloor, text, worldScaled, type Player } from "./util.ts";
@@ -56,6 +59,7 @@ type Mob = {
   loot: string;
   verb: string;
   boss?: boolean;
+  finalBoss?: boolean;
   goldMin: number;
   goldMax: number;
   maxMp: number;
@@ -79,6 +83,7 @@ type RegionRow = {
   name: string;
   generated: number;
   boss_home: number;
+  boss_role: string;
 };
 
 type WorldRow = {
@@ -88,6 +93,8 @@ type WorldRow = {
   truths: string;
   kin_json: string;
   pitch: string;
+  guide_id: string;
+  hero_name: string;
 };
 
 // 世界生成的顺序由代码排定。名字只经起名工具写入表，后面的步骤按编号去查。
@@ -98,14 +105,17 @@ export async function createWorld(pitch: string, parentNote = ""): Promise<strin
   try {
     const brief = await step("在写这片地方的调子", () => writeBrief(pitch, parentNote));
     brief.name = await step("在给世界起名", async () => (await nameBatch(briefContext(pitch, brief), [{ kind: "world", hint: "世界" }]))[0] ?? "");
+    const heroName = parentNote
+      ? ""
+      : await step("在给来人起称呼", async () => (await nameBatch(briefContext(pitch, brief, [brief.name]), [{ kind: "person", hint: "刚到这里的人" }]))[0] ?? "");
     const laid = await step("在划大地图", async () => {
       const id = nid();
       const rng = mulberry32(hashSeed(id));
       const grid = layBiomes(brief.width, brief.height, rng);
       const cells = flatten(grid);
       run(
-        `INSERT INTO worlds (id, name, pitch, tone, truths, taboos, width, height, seed, ready, parent_note, scaled, palette_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 1, ?)`,
+        `INSERT INTO worlds (id, name, pitch, tone, truths, taboos, width, height, seed, ready, parent_note, scaled, palette_json, hero_name)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?)`,
         id,
         brief.name,
         pitch,
@@ -117,6 +127,7 @@ export async function createWorld(pitch: string, parentNote = ""): Promise<strin
         String(hashSeed(id)),
         parentNote,
         JSON.stringify(brief.palette),
+        heroName.slice(0, 8),
       );
       for (const cell of cells) {
         run(
@@ -129,6 +140,7 @@ export async function createWorld(pitch: string, parentNote = ""): Promise<strin
         );
       }
       planBossHomes(id, cells);
+      assignBossRoles(id, cells.filter((cell) => cell.biome === "town").sort(byCoord)[0] ?? cells[0] ?? { x: 0, y: 0, biome: "town" });
       setAtlas(cells);
       return { worldId: id, cells };
     });
@@ -137,15 +149,15 @@ export async function createWorld(pitch: string, parentNote = ""): Promise<strin
     await step("在准备东西和数值", () => writeItems(worldId, brief, pitch));
     await step("在准备稀有的东西", async () => {
       await mintRare(worldId, "shop");
-      await mintRare(worldId, "quest");
     });
     await step("在写招式", () => writeKit(worldId, brief, pitch));
-    await step("在写怪物的种类", () => ensureKinds(worldId, brief, pitch));
-    await step("在写要办的事", () => writeThreads(worldId, cells, parentNote, brief, pitch));
+    await step("在写要办的事", async () => {
+      await writeThreads(worldId, cells, parentNote, brief, pitch);
+      await planChains(worldId, cells, brief, pitch, parentNote);
+    });
     await step("在放钥匙和锁", async () => {
       planKeys(worldId, cells);
     });
-    await step("在写人和人的关系", () => planBonds(worldId, cells, brief, pitch));
     run("UPDATE worlds SET ready = 1 WHERE id = ?", worldId);
     return worldId;
   } catch (error) {
@@ -160,6 +172,8 @@ export async function createWorld(pitch: string, parentNote = ""): Promise<strin
 export function dropWorld(worldId: string): void {
   const regions = all<{ id: string }>("SELECT id FROM regions WHERE world_id = ?", worldId).map((row) => row.id);
   for (const regionId of regions) clearRegionRows(regionId);
+  run("DELETE FROM chain_steps WHERE world_id = ?", worldId);
+  run("DELETE FROM chains WHERE world_id = ?", worldId);
   run("DELETE FROM threads WHERE world_id = ?", worldId);
   run("DELETE FROM key_locks WHERE world_id = ?", worldId);
   run("DELETE FROM monster_kinds WHERE world_id = ?", worldId);
@@ -199,19 +213,20 @@ function resetRegion(regionId: string): void {
 // 城镇不写怪物。预定的人和锁对不上时，forceReserved 再补一次。
 export async function generateRegion(worldId: string, x: number, y: number): Promise<void> {
   const region = get<RegionRow>(
-    "SELECT id, world_id, x, y, biome, name, generated, boss_home FROM regions WHERE world_id = ? AND x = ? AND y = ?",
+    "SELECT id, world_id, x, y, biome, name, generated, boss_home, boss_role FROM regions WHERE world_id = ? AND x = ? AND y = ?",
     worldId,
     x,
     y,
   );
   if (!region || region.generated) return;
-  const world = get<WorldRow>("SELECT id, name, tone, truths, kin_json, pitch FROM worlds WHERE id = ?", worldId);
+  const world = get<WorldRow>("SELECT id, name, tone, truths, kin_json, pitch, guide_id, hero_name FROM worlds WHERE id = ?", worldId);
   if (!world) return;
   openJob();
   try {
     const stored = get<{ palette_json: string }>("SELECT palette_json FROM worlds WHERE id = ?", worldId);
     setPalette(paletteFromJson(stored?.palette_json));
     setAtlas(all<{ x: number; y: number; biome: string }>("SELECT x, y, biome FROM regions WHERE world_id = ? ORDER BY y, x", worldId));
+    await ensureWorldReady(world);
     await step("在给这一格起名", () => nameRegion(world, region));
     const near = all<{ sighting: string }>(
       `SELECT sighting FROM regions
@@ -233,14 +248,19 @@ export async function generateRegion(worldId: string, x: number, y: number): Pro
     };
     const people = await step("在给这一格安排人", () => writePeople(world, region, counts.npcs, near.map((row) => row.sighting)));
     const props = await step("在安排能用的东西", () => writeProps(world, region, counts.props));
+    if (region.biome !== "town" || region.boss_home) {
+      await step("在写怪物的种类", () => ensureKindsFor(world));
+    }
     const regular = region.biome === "town" ? [] : await step("在安排怪物", () => writeMonsters(world, region, counts.monsters));
     const bosses = region.boss_home ? await step("在安排最难对付的", () => writeBoss(world, region)) : [];
     await step("在把这一格铺好", async () => {
       layDown(world, region, tiles, spots, people, props, [...regular, ...bosses]);
+      bindDestSteps(worldId, region);
       await forceReserved(world, region, tiles);
+      if (region.boss_role === "final") await placeFinalLock(world, region, tiles);
       if (region.biome === "town") run("DELETE FROM monsters WHERE region_id = ? AND boss = 0", region.id);
       await ensureRest(world, region, tiles);
-      offerQuests(worldId, region);
+      await designateGuide(world, region, tiles);
       run(
         "UPDATE regions SET tiles = ?, mask = ?, local_w = ?, local_h = ?, generated = 1 WHERE id = ?",
         stringifyGrid(tiles),
@@ -270,8 +290,10 @@ export async function placePlayer(worldId: string, who: Player | undefined): Pro
     town.id,
   );
   if (!region) return;
-  const x = Math.floor(region.local_w / 2);
-  const y = Math.floor(region.local_h / 2);
+  const beside = spawnBesideGuide(worldId, town.id, region.local_w, region.local_h);
+  const x = beside[0];
+  const y = beside[1];
+  const hero = get<{ hero_name: string }>("SELECT hero_name FROM worlds WHERE id = ?", worldId)?.hero_name ?? "";
   const scaled = get<{ scaled: number }>("SELECT scaled FROM worlds WHERE id = ?", worldId)?.scaled === 1;
   const kit = get<{
     skill_a_name: string;
@@ -287,19 +309,21 @@ export async function placePlayer(worldId: string, who: Player | undefined): Pro
   );
   if (who && !scaled) {
     run(
-      "UPDATE player SET hp = max_hp, world_id = ?, rx = ?, ry = ?, x = ?, y = ?, mode = 'explore', focus_id = NULL WHERE id = 1",
+      "UPDATE player SET hp = max_hp, world_id = ?, rx = ?, ry = ?, x = ?, y = ?, mode = 'explore', focus_id = NULL, name = ?, hints = '[]', hints_on = 1, opened = 0 WHERE id = 1",
       worldId,
       town.x,
       town.y,
       x,
       y,
+      hero,
     );
   } else if (who) {
     run(
       `UPDATE player SET hp = 100, max_hp = 100, mp = 100, max_mp = 100,
         skill_a_name = ?, skill_a_effect = ?, skill_a_cost = ?,
         skill_b_name = ?, skill_b_effect = ?, skill_b_cost = ?, charge_name = ?,
-        world_id = ?, rx = ?, ry = ?, x = ?, y = ?, mode = 'explore', focus_id = NULL WHERE id = 1`,
+        world_id = ?, rx = ?, ry = ?, x = ?, y = ?, mode = 'explore', focus_id = NULL,
+        name = ?, hints = '[]', hints_on = 1, opened = 0 WHERE id = 1`,
       kit?.skill_a_name ?? "",
       kit?.skill_a_effect ?? "",
       kit?.skill_a_cost ?? 0,
@@ -312,12 +336,13 @@ export async function placePlayer(worldId: string, who: Player | undefined): Pro
       town.y,
       x,
       y,
+      hero,
     );
   } else {
     run(
       `INSERT INTO player (id, hp, max_hp, gold, steps, world_id, rx, ry, x, y, mode, mp, max_mp,
-        skill_a_name, skill_a_effect, skill_a_cost, skill_b_name, skill_b_effect, skill_b_cost, charge_name)
-       VALUES (1, ?, ?, ?, 0, ?, ?, ?, ?, ?, 'explore', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        skill_a_name, skill_a_effect, skill_a_cost, skill_b_name, skill_b_effect, skill_b_cost, charge_name, name)
+       VALUES (1, ?, ?, ?, 0, ?, ?, ?, ?, ?, 'explore', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       scaled ? 100 : 12,
       scaled ? 100 : 12,
       scaled ? 20 : 6,
@@ -335,11 +360,13 @@ export async function placePlayer(worldId: string, who: Player | undefined): Pro
       kit?.skill_b_effect ?? "",
       kit?.skill_b_cost ?? 0,
       kit?.charge_name ?? "",
+      hero,
     );
     const food = get<{ id: string }>("SELECT id FROM items WHERE world_id = ? AND kind = 'food' LIMIT 1", worldId);
     if (food) run("INSERT INTO inventory (item_id, qty) VALUES (?, 1)", food.id);
   }
-  journal(await openArriveLine(worldId), player()?.steps ?? 0);
+  const parent = get<{ parent_note: string }>("SELECT parent_note FROM worlds WHERE id = ?", worldId)?.parent_note ?? "";
+  if (parent) journal(await openArriveLine(worldId), player()?.steps ?? 0);
 }
 
 async function openArriveLine(worldId: string): Promise<string> {
@@ -352,7 +379,7 @@ async function openArriveLine(worldId: string): Promise<string> {
     "SELECT name FROM regions WHERE world_id = ? AND biome = 'town' ORDER BY y, x LIMIT 1",
     worldId,
   );
-  const data = await completeJson(
+  const data = await completeJsonSoft(
     "用旁白写一句短话，说明玩家刚站在这片地方的起点、还能往外走。要贴合调子。不要发东西，不要新编人名。可以沿用已有地名。只返回 JSON：{\"line\":\"\"}。",
     `世界：${row?.name || ""}\n开局话：${row?.pitch || ""}\n调子：${row?.tone || ""}\n起点城镇：${town?.name || ""}\n底稿：${fallback}`,
   );
@@ -372,7 +399,7 @@ async function writeBrief(pitch: string, parentNote: string): Promise<Brief> {
     palette: settlePalette(null),
   };
   const data = await completeJson(
-    "根据玩家的一段话写世界简介。只返回 JSON：tone, truths(字符串数组), taboos(字符串数组), width, height, colors。宽高在 8 到 24。colors 里只要 paper、ink、muted、quest、shop、foe 六个 #rrggbb。纸是页面底色，墨是正文，淡色给路和雾，事给人身上的任务标记，铺给商人，敌给怪物。颜色跟着这段话的调子，墨和纸必须明显分开。不要起地名或人名，不要写坐标。",
+    "根据玩家的一段话写世界简介。只返回 JSON：tone, truths(字符串数组), taboos(字符串数组), width, height, colors。宽高在 8 到 24。colors 里只要 paper、ink、muted、quest、shop、foe 六个 #rrggbb。纸是页面底色，墨是正文，淡色给路和雾，事给有任务的字，铺给商人，敌给怪物。颜色跟着这段话的调子，墨和纸必须明显分开，任务色、商人色、怪物色也要和墨色以及彼此分开。不要起地名或人名，不要写坐标。",
     `${pitch}\n${parentNote}`,
   );
   if (!data || typeof data !== "object") {
@@ -430,6 +457,7 @@ async function writeItems(worldId: string, brief: Brief, pitch: string): Promise
   const slots = [
     { kind: "key", hint: "钥匙" },
     { kind: "key", hint: "另一把钥匙" },
+    { kind: "key", hint: "打开最终那间屋子的钥匙" },
     { kind: "weapon", hint: "武器" },
     { kind: "weapon", hint: "另一件武器" },
     { kind: "food", hint: "食物" },
@@ -483,6 +511,9 @@ async function writeItems(worldId: string, brief: Brief, pitch: string): Promise
       heal,
     );
   });
+  const keys = all<{ id: string }>("SELECT id FROM items WHERE world_id = ? AND kind = 'key' ORDER BY rowid", worldId);
+  const last = keys[keys.length - 1];
+  if (last) run("UPDATE worlds SET final_key_id = ? WHERE id = ?", last.id, worldId);
 }
 
 async function writeThreads(worldId: string, cells: Cell[], parentNote: string, brief: Brief, pitch: string): Promise<void> {
@@ -548,14 +579,7 @@ async function writeThreads(worldId: string, cells: Cell[], parentNote: string, 
     row.personName = personNames[index] || "";
     if (row.template === "talk") row.name = row.personName;
   });
-  const data = await completeJson(
-    SKILLS.quest,
-    `下面这些事已经定了，只把每一件改写成当事人会说的一句短话。不要换类型，不要新编目标。只返回 JSON：{"notes":[...]}，数量一致。\n${planned.map((row) => row.line).join("\n")}`,
-  );
-  const notes = data && typeof data === "object" && Array.isArray((data as { notes?: unknown }).notes)
-    ? (data as { notes: unknown[] }).notes.map((note) => text(note, ""))
-    : [];
-  for (const [index, row] of planned.entries()) {
+  for (const row of planned) {
     if (row.template === "deliver" && !row.name) continue;
     if ((row.template === "talk") && !row.personName) continue;
     run(
@@ -565,7 +589,7 @@ async function writeThreads(worldId: string, cells: Cell[], parentNote: string, 
       worldId,
       row.template,
       JSON.stringify({
-        line: (notes[index] || row.line).slice(0, 40),
+        line: row.line.slice(0, 40),
         giverX: giver.x,
         giverY: giver.y,
         itemId: row.item,
@@ -578,29 +602,6 @@ async function writeThreads(worldId: string, cells: Cell[], parentNote: string, 
       row.y,
     );
   }
-  const home = get<{ id: string; name: string; x: number; y: number }>(
-    "SELECT id, name, x, y FROM regions WHERE world_id = ? AND boss_home = 1 ORDER BY y, x LIMIT 1",
-    worldId,
-  );
-  const reward = get<{ id: string }>("SELECT id FROM items WHERE world_id = ? AND note = 'rare-quest'", worldId);
-  if (!giver || !home?.name || !reward?.id) return;
-  const bossLine = await polishBossGoal(brief, pitch, home.name);
-  run(
-    `INSERT INTO threads (id, world_id, template, note, reserved_npc, target_ref, target_name, at_x, at_y, used)
-     VALUES (?, ?, 'boss', ?, '', ?, ?, ?, ?, 0)`,
-    nid(),
-    worldId,
-    JSON.stringify({
-      line: bossLine,
-      giverX: giver.x,
-      giverY: giver.y,
-      itemId: reward.id,
-    }),
-    home.id,
-    home.name,
-    home.x,
-    home.y,
-  );
 }
 
 function planKeys(worldId: string, cells: Cell[]): void {
@@ -682,6 +683,7 @@ async function writePeople(world: WorldRow, region: RegionRow, count: number, ne
   const forced: Person[] = bondedPeople(world.kin_json, region);
   for (const reserved of reservedPeople(world.id, region)) {
     if (forced.some((row) => row.id === reserved.id)) continue;
+    if (get<{ id: string }>("SELECT id FROM npcs WHERE id = ?", reserved.id)) continue;
     forced.push(person(reserved.id, reserved.name, "", undefined));
   }
   const need = Math.max(count, forced.length, region.biome === "wild" ? 0 : 1);
@@ -866,6 +868,7 @@ function layDown(world: WorldRow, region: RegionRow, tiles: string[][], spots: A
     return spot;
   };
   for (const person of people) {
+    if (get<{ id: string }>("SELECT id FROM npcs WHERE id = ?", person.id)) continue;
     const spot = take();
     if (!spot) break;
     const shelf = person.shop ? shopStock(world.id) : { stock: "[]", hold: 0 };
@@ -936,8 +939,8 @@ function layDown(world: WorldRow, region: RegionRow, tiles: string[][], spots: A
     if (!spot) break;
     run(
       `INSERT INTO monsters (id, region_id, x, y, name, verb, hp, max_hp, dmg, gold_min, gold_max, loot_item_id, respawn_steps, boss,
-        mp, max_mp, skill_a_name, skill_a_effect, skill_a_cost, skill_b_name, skill_b_effect, skill_b_cost, charge_name, temperament, kind_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        mp, max_mp, skill_a_name, skill_a_effect, skill_a_cost, skill_b_name, skill_b_effect, skill_b_cost, charge_name, temperament, kind_id, final_boss)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       nid(),
       region.id,
       spot[0],
@@ -963,6 +966,7 @@ function layDown(world: WorldRow, region: RegionRow, tiles: string[][], spots: A
       mob.chargeName,
       mob.temperament,
       mob.kindId,
+      mob.finalBoss ? 1 : 0,
     );
     if (mob.loot) {
       run(
@@ -1119,20 +1123,54 @@ async function ensureRest(world: WorldRow, region: RegionRow, tiles: string[][])
   );
 }
 
+async function placeFinalLock(world: WorldRow, region: RegionRow, tiles: string[][]): Promise<void> {
+  const keyId = get<{ final_key_id: string }>("SELECT final_key_id FROM worlds WHERE id = ?", world.id)?.final_key_id ?? "";
+  const key = keyId ? get<{ name: string }>("SELECT name FROM items WHERE id = ?", keyId) : undefined;
+  if (!keyId || !key?.name) return;
+  const exists = get<{ id: string }>("SELECT id FROM props WHERE region_id = ? AND key_item_id = ? LIMIT 1", region.id, keyId);
+  if (exists) return;
+  const names = await nameBatch(worldContext(world, [region.name, key.name]), [{ kind: "prop", hint: `锁，钥匙用物品表里的${key.name}` }]);
+  const name = (names[0] || "").slice(0, 16);
+  if (!name) return;
+  const used = new Set(
+    [
+      ...all<{ x: number; y: number }>("SELECT x, y FROM npcs WHERE region_id = ?", region.id),
+      ...all<{ x: number; y: number }>("SELECT x, y FROM props WHERE region_id = ?", region.id),
+      ...all<{ x: number; y: number }>("SELECT x, y FROM monsters WHERE region_id = ?", region.id),
+    ].map((cell) => `${cell.x},${cell.y}`),
+  );
+  const boss = get<{ x: number; y: number }>("SELECT x, y FROM monsters WHERE region_id = ? AND final_boss = 1 LIMIT 1", region.id);
+  const near = boss
+    ? ([[boss.x + 1, boss.y], [boss.x - 1, boss.y], [boss.x, boss.y + 1], [boss.x, boss.y - 1]] as Array<[number, number]>)
+    : [];
+  const open = (cells: Array<[number, number]>) => cells.find((cell) => !used.has(`${cell[0]},${cell[1]}`) && tiles[cell[1]]?.[cell[0]] !== "+");
+  const spot = open(near) ?? open(sideSpots(tiles));
+  if (!spot) return;
+  const fact = `锁着。缺的是${key.name}。`;
+  run(
+    `INSERT INTO props (id, region_id, x, y, name, fact, replies, locked_replies, open_replies, layer, key_item_id, opens_obstacle)
+     VALUES (?, ?, ?, ?, ?, ?, '[]', ?, '[]', 'locked', ?, 1)`,
+    nid(),
+    region.id,
+    spot[0],
+    spot[1],
+    name,
+    fact,
+    JSON.stringify([fact]),
+    keyId,
+  );
+}
+
 function planBossHomes(worldId: string, cells: Cell[]): void {
   const towns = cells.filter((cell) => cell.biome === "town").sort(byCoord);
   const home = towns[0] ?? cells[0];
   if (!home) return;
-  const count = Math.max(1, Math.min(5, Math.round(cells.length / 40)));
+  const count = bossCountFor(cells.length);
   const split = count >= 5
     ? { town: 1, village: 1, wild: 3 }
     : count === 4
       ? { town: 1, village: 1, wild: 2 }
-      : count === 3
-        ? { town: 1, village: 1, wild: 1 }
-        : count === 2
-          ? { town: 0, village: 1, wild: 1 }
-          : { town: 0, village: 0, wild: 1 };
+      : { town: 1, village: 1, wild: 1 };
   const picked: Cell[] = [];
   const take = (biome: Biome, need: number): number => {
     const pool = cells.filter((cell) => cell.biome === biome && !picked.some((row) => row.x === cell.x && row.y === cell.y));
@@ -1191,6 +1229,7 @@ async function writeBoss(world: WorldRow, region: RegionRow): Promise<Mob[]> {
       respawn: 0,
       loot: "",
       boss: true,
+      finalBoss: region.boss_role === "final",
       goldMin: BOSS_STATS.goldMin,
       goldMax: BOSS_STATS.goldMax,
       maxMp: 100,
@@ -1207,12 +1246,14 @@ async function writeBoss(world: WorldRow, region: RegionRow): Promise<Mob[]> {
 }
 
 function offerQuests(worldId: string, region: RegionRow): void {
-  const people = all<{ id: string }>("SELECT id FROM npcs WHERE region_id = ? ORDER BY shop ASC, rowid", region.id);
+  const people = all<{ id: string; name: string }>("SELECT id, name FROM npcs WHERE region_id = ? ORDER BY shop ASC, rowid", region.id);
   if (!people.length) return;
   const active = get<{ n: number }>("SELECT COUNT(*) AS n FROM quests WHERE status = 'active'")?.n ?? 0;
   if (active >= 3) return;
   let cursor = 0;
   let offered = 0;
+  const guideId = get<{ guide_id: string }>("SELECT guide_id FROM worlds WHERE id = ?", worldId)?.guide_id ?? "";
+  const hero = player()?.name || get<{ hero_name: string }>("SELECT hero_name FROM worlds WHERE id = ?", worldId)?.hero_name || "";
   const threads = all<{
     id: string;
     template: string;
@@ -1230,48 +1271,232 @@ function offerQuests(worldId: string, region: RegionRow): void {
   );
   for (const thread of threads) {
     if (offered >= 2) break;
-    const note = JSON.parse(thread.note || "{}") as { line?: string; giverX?: number; giverY?: number; itemId?: string };
-    if (note.giverX !== region.x || note.giverY !== region.y) continue;
+    const note = JSON.parse(thread.note || "{}") as { line?: string; giverX?: number; giverY?: number; itemId?: string; personName?: string };
+    const hard = thread.template === "boss";
+    const guideHere = Boolean(guideId && people.some((row) => row.id === guideId));
+    if (hard) {
+      if (!guideHere) continue;
+    } else if (note.giverX !== region.x || note.giverY !== region.y) {
+      continue;
+    }
     const targetRef = thread.template === "deliver"
       ? `${note.itemId || thread.target_ref}|${thread.reserved_npc}`
       : thread.template === "talk"
         ? thread.reserved_npc
         : regionIdAt(worldId, thread.at_x, thread.at_y);
-    const hard = thread.template === "boss";
-    const giver = people[cursor % people.length];
-    cursor += 1;
+    const giver = hard && guideId ? people.find((row) => row.id === guideId) : people[cursor % people.length];
+    if (!hard) cursor += 1;
     if (!giver) continue;
     const cared = upsetIfWronged(giver.id);
+    const gold = hard ? 0 : 8;
+    const reward = hard ? null : rewardItem(worldId, note.itemId || "");
+    const place = thread.template === "talk" || thread.template === "deliver" ? regionName(worldId, thread.at_x, thread.at_y) : thread.target_name;
+    const person = note.personName || thread.target_name;
+    const item = thread.template === "deliver" ? thread.target_name : "";
+    const say = draftSay({
+      template: thread.template,
+      giver: giver.name,
+      place,
+      person,
+      item,
+      player: hero,
+      reward: draftReward(gold, reward),
+    });
+    const id = nid();
     run(
-      `INSERT INTO quests (id, giver_id, template, target_ref, target_name, count_need, count_have, status, reward_gold, reward_item, phrase, allow_betray)
-       VALUES (?, ?, ?, ?, ?, 1, 0, 'offered', ?, ?, ?, ?)`,
-      nid(),
+      `INSERT INTO quests (id, giver_id, template, target_ref, target_name, count_need, count_have, status, reward_gold, reward_item, phrase, say, brief, allow_betray)
+       VALUES (?, ?, ?, ?, ?, 1, 0, 'offered', ?, ?, ?, ?, ?, ?)`,
+      id,
       giver.id,
       thread.template,
       targetRef,
       thread.target_name,
-      hard ? 0 : 8,
-      hard ? note.itemId || null : rewardItem(worldId, note.itemId || ""),
+      gold,
+      reward,
       (note.line || thread.target_name).slice(0, 40),
+      say,
+      "",
       hard ? 0 : cared ? 1 : 0,
     );
+    const stored = get<QuestRow>("SELECT * FROM quests WHERE id = ?", id);
+    if (stored) run("UPDATE quests SET brief = ? WHERE id = ?", liveBrief(stored), id);
     run("UPDATE threads SET used = 1 WHERE id = ?", thread.id);
     offered += 1;
-    const who = nameOfNpc(giver.id);
-    const phrase = (note.line || thread.target_name).slice(0, 40);
-    if (who) journal(phrase ? `${who}想拜托你：${phrase}` : `${who}有事想拜托你。`, player()?.steps ?? 0);
+    if (giver.name) journal(`${giver.name}有事想拜托你。`, player()?.steps ?? 0);
   }
 }
 
-async function polishBossGoal(brief: Brief, pitch: string, homeName: string): Promise<string> {
-  const fallback = `解决${homeName}最难对付的那个`;
-  const data = await completeJson(
-    "用这片地方的调子，把「去某处解决最难对付的那个」收成一句给玩家看的短目标。可以沿用已有地名，不要新编地名或人名，不要写奖励。只返回 JSON：{\"line\":\"\"}。",
-    `开局话：${pitch}\n调子：${brief.tone}\n地点：${homeName}\n底稿：${fallback}`,
+async function ensureWorldReady(world: WorldRow): Promise<void> {
+  if (world.kin_json) return;
+  const generated = get<{ n: number }>("SELECT COUNT(*) AS n FROM regions WHERE world_id = ? AND generated = 1", world.id)?.n ?? 0;
+  if (generated === 0) return;
+  const cells = all<{ x: number; y: number; biome: Biome }>(
+    "SELECT x, y, biome FROM regions WHERE world_id = ? ORDER BY y, x",
+    world.id,
   );
-  const line = data && typeof data === "object" ? text((data as { line?: unknown }).line, "") : "";
-  if (!line || /给你|获得|任务完成/.test(line)) return fallback;
-  return line.slice(0, 40);
+  const brief = briefFromWorld(world);
+  await step("在写人和人的关系", () => planBonds(world.id, cells, brief, world.pitch));
+  world.kin_json = get<{ kin_json: string }>("SELECT kin_json FROM worlds WHERE id = ?", world.id)?.kin_json ?? "";
+  plantDeferredBonds(world);
+}
+
+function plantDeferredBonds(world: WorldRow): void {
+  const regions = all<RegionRow>(
+    "SELECT id, world_id, x, y, biome, name, generated, boss_home FROM regions WHERE world_id = ? AND generated = 1",
+    world.id,
+  );
+  for (const region of regions) {
+    const tiles = parseTiles(region.id);
+    if (!tiles.length) continue;
+    const used = new Set(
+      [
+        ...all<{ x: number; y: number }>("SELECT x, y FROM npcs WHERE region_id = ?", region.id),
+        ...all<{ x: number; y: number }>("SELECT x, y FROM props WHERE region_id = ?", region.id),
+        ...all<{ x: number; y: number }>("SELECT x, y FROM monsters WHERE region_id = ?", region.id),
+      ].map((cell) => `${cell.x},${cell.y}`),
+    );
+    const take = (): [number, number] | null => {
+      const spot = sideSpots(tiles).find((cell) => !used.has(`${cell[0]},${cell[1]}`));
+      if (!spot) return null;
+      used.add(`${spot[0]},${spot[1]}`);
+      if (tiles[spot[1]][spot[0]] === "+") tiles[spot[1]][spot[0]] = floorChar(region.biome);
+      return spot;
+    };
+    for (const who of bondedPeople(world.kin_json, region)) {
+      if (get<{ id: string }>("SELECT id FROM npcs WHERE id = ?", who.id)) continue;
+      const spot = take();
+      if (!spot) break;
+      run(
+        `INSERT INTO npcs (id, region_id, x, y, name, role, voice, cares, never, public_line, shop, stock, relations, sex, age, look)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '[]', ?, ?, ?, ?)`,
+        who.id,
+        region.id,
+        spot[0],
+        spot[1],
+        who.name,
+        who.role,
+        who.voice,
+        who.cares,
+        who.never,
+        who.publicLine,
+        JSON.stringify(who.relations),
+        who.sex || offlineBody(who.id).sex,
+        who.age || offlineBody(who.id).age,
+        who.look,
+      );
+    }
+    for (const thing of thingsAt(world.kin_json, region)) {
+      if (get<{ id: string }>("SELECT id FROM props WHERE region_id = ? AND item_id = ?", region.id, thing.itemId)) continue;
+      const spot = take();
+      if (!spot) break;
+      run(
+        `INSERT INTO props (id, region_id, x, y, name, fact, replies, item_id, layer)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'normal')`,
+        nid(),
+        region.id,
+        spot[0],
+        spot[1],
+        thing.name,
+        thing.reply,
+        JSON.stringify([thing.reply]),
+        thing.itemId,
+      );
+    }
+    run("UPDATE regions SET tiles = ? WHERE id = ?", stringifyGrid(tiles), region.id);
+  }
+}
+
+async function ensureKindsFor(world: WorldRow): Promise<void> {
+  const brief = briefFromWorld(world);
+  await ensureKinds(world.id, brief, world.pitch);
+}
+
+function briefFromWorld(world: WorldRow): Brief {
+  let truths: string[] = [];
+  try {
+    const parsed = JSON.parse(world.truths) as unknown;
+    if (Array.isArray(parsed)) truths = parsed.map((item) => text(item, "")).filter(Boolean);
+  } catch {
+    truths = [];
+  }
+  return {
+    name: world.name,
+    tone: world.tone,
+    truths,
+    taboos: [],
+    width: 10,
+    height: 8,
+    palette: paletteFromJson(get<{ palette_json: string }>("SELECT palette_json FROM worlds WHERE id = ?", world.id)?.palette_json),
+  };
+}
+
+async function designateGuide(world: WorldRow, region: RegionRow, tiles: string[][]): Promise<void> {
+  const current = get<{ guide_id: string }>("SELECT guide_id FROM worlds WHERE id = ?", world.id)?.guide_id ?? "";
+  if (current) {
+    world.guide_id = current;
+    return;
+  }
+  let npc = get<{ id: string; name: string }>(
+    "SELECT id, name FROM npcs WHERE region_id = ? ORDER BY shop ASC, rowid LIMIT 1",
+    region.id,
+  );
+  if (!npc) {
+    const names = await nameBatch(worldContext(world, [region.name, world.name]), [{ kind: "person", hint: `${region.name}里等着说话的人` }]);
+    const name = (names[0] || "").slice(0, 16);
+    if (!name) return;
+    const spots = sideSpots(tiles);
+    const used = new Set(
+      [
+        ...all<{ x: number; y: number }>("SELECT x, y FROM npcs WHERE region_id = ?", region.id),
+        ...all<{ x: number; y: number }>("SELECT x, y FROM props WHERE region_id = ?", region.id),
+        ...all<{ x: number; y: number }>("SELECT x, y FROM monsters WHERE region_id = ?", region.id),
+      ].map((cell) => `${cell.x},${cell.y}`),
+    );
+    const spot = spots.find((cell) => !used.has(`${cell[0]},${cell[1]}`)) ?? [Math.floor((tiles[0]?.length ?? 2) / 2), Math.floor(tiles.length / 2)];
+    const id = nid();
+    run(
+      `INSERT INTO npcs (id, region_id, x, y, name, role, voice, cares, never, public_line, shop, stock, sex, age, look)
+       VALUES (?, ?, ?, ?, ?, '引路的人', '说话短，带具体的事', '眼前的日子', '不承认没发生的事', '', 0, '[]', ?, ?, '')`,
+      id,
+      region.id,
+      spot[0],
+      spot[1],
+      name,
+      offlineBody(id).sex,
+      offlineBody(id).age,
+    );
+    npc = { id, name };
+  }
+  run("UPDATE worlds SET guide_id = ? WHERE id = ?", npc.id, world.id);
+  world.guide_id = npc.id;
+}
+
+function spawnBesideGuide(worldId: string, regionId: string, width: number, height: number): [number, number] {
+  const guideId = get<{ guide_id: string }>("SELECT guide_id FROM worlds WHERE id = ?", worldId)?.guide_id ?? "";
+  const guide = guideId ? get<{ x: number; y: number }>("SELECT x, y FROM npcs WHERE id = ?", guideId) : undefined;
+  const tiles = parseTiles(regionId);
+  const cx = Math.floor(width / 2);
+  const cy = Math.floor(height / 2);
+  if (!guide) return [cx, cy];
+  const near: Array<[number, number]> = [
+    [guide.x + 1, guide.y],
+    [guide.x - 1, guide.y],
+    [guide.x, guide.y + 1],
+    [guide.x, guide.y - 1],
+  ];
+  for (const [x, y] of near) {
+    if (y < 0 || x < 0 || y >= tiles.length || x >= (tiles[0]?.length ?? 0)) continue;
+    if (tiles[y]?.[x] === "+") continue;
+    const busy = get<{ id: string }>("SELECT id FROM npcs WHERE region_id = ? AND x = ? AND y = ?", regionId, x, y);
+    if (busy) continue;
+    return [x, y];
+  }
+  return [cx, cy];
+}
+
+function parseTiles(regionId: string): string[][] {
+  const tiles = get<{ tiles: string }>("SELECT tiles FROM regions WHERE id = ?", regionId)?.tiles ?? "";
+  return tiles ? parseGrid(tiles) : [];
 }
 
 function rewardItem(worldId: string, exceptId: string): string | null {
@@ -1306,15 +1531,32 @@ function shopStock(worldId: string): { stock: string; hold: number } {
 }
 
 function reservedPeople(worldId: string, region: RegionRow): Array<{ id: string; name: string }> {
-  return all<{ reserved_npc: string; target_name: string }>(
+  const fromThreads = all<{ reserved_npc: string; target_name: string }>(
     "SELECT reserved_npc, target_name FROM threads WHERE world_id = ? AND at_x = ? AND at_y = ? AND reserved_npc != ''",
     worldId,
     region.x,
     region.y,
-  )
-    .filter((row) => row.reserved_npc)
+  );
+  const fromSteps = all<{ reserved_npc: string; target_name: string }>(
+    `SELECT chain_steps.reserved_npc AS reserved_npc, chain_steps.target_name AS target_name
+     FROM chain_steps JOIN chains ON chains.id = chain_steps.chain_id
+     WHERE chain_steps.reserved_npc != '' AND chain_steps.at_x = ? AND chain_steps.at_y = ?
+       AND (chains.world_id = ? OR chains.dest_world = ?)`,
+    region.x,
+    region.y,
+    worldId,
+    worldId,
+  );
+  const seen = new Set<string>();
+  return [...fromThreads, ...fromSteps]
+    .filter((row) => row.reserved_npc && row.target_name)
+    .filter((row) => {
+      if (seen.has(row.reserved_npc)) return false;
+      seen.add(row.reserved_npc);
+      return true;
+    })
     .map((row) => ({ id: row.reserved_npc, name: row.target_name }))
-    .filter((row) => row.name);
+    .filter((row) => !get<{ id: string }>("SELECT id FROM npcs WHERE id = ?", row.id));
 }
 
 function addRule(npcId: string, when: string, ref: string, effect: string, line: string): void {
@@ -1630,7 +1872,7 @@ async function ensureKinds(worldId: string, brief: Brief, pitch: string): Promis
   const have = get<{ n: number }>("SELECT COUNT(*) AS n FROM monster_kinds WHERE world_id = ?", worldId);
   if ((have?.n ?? 0) >= 4) return;
   const pack = ratedOf(worldId);
-  const world = get<WorldRow>("SELECT id, name, tone, truths, kin_json, pitch FROM worlds WHERE id = ?", worldId);
+  const world = get<WorldRow>("SELECT id, name, tone, truths, kin_json, pitch, guide_id, hero_name FROM worlds WHERE id = ?", worldId);
   if (!world) return;
   const priorLarge = priorKind("large", 0);
   const seeded = offlineEffects(hashSeed(`${worldId}:large`), 1)[0] ?? "heavy";
@@ -1695,7 +1937,7 @@ export async function mintRare(worldId: string, source: "shop" | "quest" | "boss
   const note = `rare-${source}`;
   const existing = get<{ id: string }>("SELECT id FROM items WHERE world_id = ? AND note = ?", worldId, note);
   if (existing?.id) return existing.id;
-  const world = get<WorldRow>("SELECT id, name, tone, truths, kin_json, pitch FROM worlds WHERE id = ?", worldId);
+  const world = get<WorldRow>("SELECT id, name, tone, truths, kin_json, pitch, guide_id, hero_name FROM worlds WHERE id = ?", worldId);
   if (!world) return "";
   const pack = ratedOf(worldId);
   const kind = source === "shop" ? "weapon" : source === "quest" ? "armor" : "trinket";

@@ -3,6 +3,7 @@ import { databaseError, initDatabase } from "./db.ts";
 import { readConfig, writeConfig } from "./config.ts";
 import { isLlmHardError, listModels, testModel } from "./llm.ts";
 import { act, move, startGame, talk } from "./play.ts";
+import { answerHelp } from "./help.ts";
 import { text } from "./util.ts";
 import { buildView, snapshot } from "./view.ts";
 import { progressSnapshot } from "./progress.ts";
@@ -33,6 +34,7 @@ function freePath(method: string, url: string): boolean {
   if (method === "GET" && url === "/api/models") return true;
   if (method === "POST" && url === "/api/settings") return true;
   if (method === "POST" && url === "/api/llm/test") return true;
+  if (method === "POST" && url === "/api/help") return true;
   return false;
 }
 
@@ -124,6 +126,11 @@ async function handle(req: IncomingMessage, res: ServerResponse, url: string): P
       const message = error instanceof Error ? error.message : String(error);
       send(res, 200, { ok: false, error: message });
     }
+    return;
+  }
+  if (req.method === "POST" && url === "/api/help") {
+    const data = await readBody(req);
+    send(res, 200, { say: await answerHelp(text(data.question, "")) });
     return;
   }
   if (req.method === "POST" && url === "/api/settings") {

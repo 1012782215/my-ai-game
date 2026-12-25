@@ -1,6 +1,7 @@
 // 页面只负责画。格子、对话、战斗和存档都由服务器算好再送来。
 type Cell = { ch: string; kind: string; note: string };
-type Action = { id: string; label: string };
+type Action = { id: string; label: string; hint: string };
+type Hint = { id: string; text: string };
 type View = {
   screen: "title" | "play" | "error";
   error: string;
@@ -17,12 +18,18 @@ type View = {
   saved: boolean;
   log: string[];
   map: Cell[][];
-  atlas: Array<{ x: number; y: number; ch: string; name: string; sighting: string; here: boolean; seen: boolean; generated: boolean }>;
+  atlas: Array<{ x: number; y: number; ch: string; name: string; sighting: string; here: boolean; seen: boolean; generated: boolean; quest: boolean; note: string }>;
+  atlasRim: { n: boolean; s: boolean; e: boolean; w: boolean; notes: { N: string; S: string; E: string; W: string } };
   bag: Array<{ id: string; name: string; kind: string; qty: number; worn: boolean; slot: string; durability: number; affixName: string }>;
   worn: { hand: string; body: string; wear: string };
   canWear: boolean;
-  quests: Array<{ id: string; line: string; status: string }>;
+  quests: Array<{ id: string; line: string; status: string; brief: string; say: string; spine: boolean }>;
   goal: string;
+  next: string;
+  hint: Hint | null;
+  arrive: string;
+  glyphs: Array<[string, string]>;
+  canAsk: boolean;
   talk: { name: string; shop: Array<{ id: string; name: string; price: number }>; memories: Array<{ id: string; text: string }> } | null;
   combat: { name: string; hp: number; max: number; mp: number; maxMp: number } | null;
   actions: Action[];
@@ -38,10 +45,14 @@ let tab = "地图";
 let busy = false;
 let pending: string | null = null;
 let atlasLine = "";
+let mapLine = "";
 let note = "";
+let helpSay = "";
 let models: string[] = [];
 let watching = 0;
 let watchToken = 0;
+let paving = "";
+let keepPlay = false;
 
 type Progress = {
   busy: boolean;
@@ -51,27 +62,6 @@ type Progress = {
   palette: Palette | null;
   model: { yes: number; no: number; cache: number };
 };
-
-const legend = [
-  ["*", "你"],
-  ["-", "城里的路"],
-  ['"', "村里的路"],
-  ["~", "野地"],
-  ["+", "过不去"],
-  ["!", "这里有事可以接"],
-  ["?", "可以把事情交上"],
-  ["i", "接了还没做完"],
-  ["$", "商人"],
-  ["p", "没有事情的人"],
-  ["%", "能用的东西"],
-  ["w", "会挡路的怪物"],
-  ["W", "这一带最难对付的"],
-  ["<", "世界西边，走出去会到另一处"],
-  [">", "世界东边"],
-  ["^", "世界北边"],
-  ["v", "世界南边"],
-  ["·", "还没看见"],
-];
 
 window.addEventListener("keydown", (event) => {
   const tag = (event.target as HTMLElement | null)?.tagName;
@@ -90,7 +80,7 @@ async function go(dir: string): Promise<void> {
   }
   busy = true;
   try {
-    if (needsFresh(dir)) watchGeneration();
+    if (needsFresh(dir)) watchGeneration(true);
     view = await post("/api/move", { dir });
     render();
   } catch (error) {
@@ -98,6 +88,8 @@ async function go(dir: string): Promise<void> {
     render();
   } finally {
     stopWatch();
+    paving = "";
+    keepPlay = false;
     busy = false;
     const next = pending;
     pending = null;
@@ -143,12 +135,17 @@ function needsFresh(dir: string): boolean {
   const here = view.atlas.find((cell) => cell.here);
   if (!here) return true;
   const next = view.atlas.find((cell) => cell.x === here.x + delta[0] && cell.y === here.y + delta[1]);
-  if (!next) return true;
+  if (!next) {
+    paving = "另一片地方";
+    return true;
+  }
+  paving = next.name || "这一格";
   return !next.generated;
 }
 
-function watchGeneration(): void {
+function watchGeneration(keep = false): void {
   stopWatch();
+  keepPlay = keep;
   const token = ++watchToken;
   const paint = (): void => {
     if (token !== watchToken) return;
@@ -191,11 +188,22 @@ function paintGeneration(progress: Progress): void {
   const model = progress.model ?? { yes: 0, no: 0, cache: 0 };
   const modelLine = `模型：用上 ${model.yes} 次，离线 ${model.no} 次，缓存 ${model.cache} 次`;
   applyPalette(progress.palette);
+  const pavingLine = paving ? (paving === "另一片地方" ? "从边境到了另一片地方" : `在铺${paving}`) : "";
+  if (keepPlay && view?.screen === "play") {
+    app.innerHTML = `<div id="column">
+      <h1>my-ai-game</h1>
+      <div id="status">${esc(view.world)} · ${esc(view.region)}</div>
+      ${pavingLine ? `<p id="hint">${esc(pavingLine)}</p>` : ""}
+      <div id="map">${pavingLine || "在铺这一格"}</div>
+      <div id="log">${lines.map((line) => `<div>${esc(line)}</div>`).join("")}<div>${esc(modelLine)}</div></div>
+    </div>`;
+    return;
+  }
   app.innerHTML = `<div id="column"><h1>my-ai-game</h1>${grid.length ? `<div id="atlas">${grid.join("<br>")}</div>` : ""}<div id="log">${lines.map((line) => `<div>${esc(line)}</div>`).join("")}<div>${esc(modelLine)}</div></div></div>`;
 }
 
 function applyPalette(palette: Partial<Palette> | null | undefined): void {
-  const plain: Palette = { paper: "#ffffff", ink: "#000000", muted: "#666666", quest: "#000000", shop: "#000000", foe: "#000000" };
+  const plain: Palette = { paper: "#ffffff", ink: "#000000", muted: "#666666", quest: "#8a5a00", shop: "#1b6b3a", foe: "#a32020" };
   const root = document.documentElement;
   (["paper", "ink", "muted", "quest", "shop", "foe"] as const).forEach((key) => {
     const value = palette?.[key] ?? "";
@@ -232,7 +240,7 @@ function render(): void {
     bindSettings();
     document.querySelector("#enter")?.addEventListener("click", () => {
       const pitch = (document.querySelector("#pitch") as HTMLTextAreaElement | null)?.value ?? "";
-      watchGeneration();
+      watchGeneration(false);
       void post("/api/start", { pitch })
         .then((next) => {
           view = next;
@@ -250,15 +258,21 @@ function render(): void {
   const saved = view.saved ? " 已记下" : "";
   if (typeof view.note === "string") note = view.note;
   applyPalette(view.palette);
+  const hint = view.hint
+    ? `<div id="tip"><div>${esc(view.hint.text)}</div><button type="button" data-act="hint:${esc(view.hint.id)}">知道了</button></div>`
+    : "";
   app.innerHTML = `<div id="column">
     <h1>my-ai-game</h1>
-    <div id="status">体力 ${meter(view.hp, view.maxHp)} ${view.hp}/${view.maxHp}${view.maxMp > 0 ? `　蓝 ${meter(view.mp, view.maxMp)} ${view.mp}/${view.maxMp}` : ""}　钱 ${view.gold}　步 ${view.steps}${saved}<br>${esc(view.world)} · ${esc(view.region)}${view.goal ? `<br>大事：${esc(view.goal)}` : ""}${view.combat ? `<br>${esc(view.combat.name)} 体力 ${meter(view.combat.hp, view.combat.max)} ${view.combat.hp}/${view.combat.max}${view.combat.maxMp > 0 ? `　蓝 ${meter(view.combat.mp, view.combat.maxMp)} ${view.combat.mp}/${view.combat.maxMp}` : ""}` : ""}</div>
+    <div id="status">体力 ${meter(view.hp, view.maxHp)} ${view.hp}/${view.maxHp}${view.maxMp > 0 ? `　蓝 ${meter(view.mp, view.maxMp)} ${view.mp}/${view.maxMp}` : ""}　钱 ${view.gold}　步 ${view.steps}${saved}<br>${esc(view.world)} · ${esc(view.region)}${view.goal ? `<br>主线：${esc(view.goal)}` : ""}${view.next ? `<br>眼前：${esc(view.next)}` : ""}${view.combat ? `<br>${esc(view.combat.name)} 体力 ${meter(view.combat.hp, view.combat.max)} ${view.combat.hp}/${view.combat.max}${view.combat.maxMp > 0 ? `　蓝 ${meter(view.combat.mp, view.combat.maxMp)} ${view.combat.mp}/${view.combat.maxMp}` : ""}` : ""}</div>
+    ${view.arrive ? `<p id="arrive">${esc(view.arrive)}</p>` : ""}
     ${note ? `<p id="hint">${esc(note)}</p>` : ""}
+    ${hint}
     <div id="map">${drawMap(view.map)}</div>
+    <div id="map-line">${esc(mapLine)}</div>
     <div id="log">${view.log.map((line) => `<div>${esc(line)}</div>`).join("") || "<div>……</div>"}</div>
-    <div id="tabs">${["地图", "舆图", "行囊", "任务", "图例", "设置"].map((name) => `<button type="button" class="${tab === name ? "on" : ""}" data-tab="${name}">${name}</button>`).join("")}</div>
+    <div id="tabs">${["地图", "舆图", "行囊", "任务", "帮助", "图例", "设置"].map((name) => `<button type="button" class="${tab === name ? "on" : ""}" data-tab="${name}">${name}</button>`).join("")}</div>
     <div id="panel">${panel()}</div>
-    <div id="actions">${view.actions.map((action) => `<button type="button" data-act="${esc(action.id)}">${esc(action.label)}</button>`).join("")}</div>
+    <div id="actions">${view.actions.map((action) => `<button type="button" data-act="${esc(action.id)}" title="${esc(action.hint || "")}">${esc(action.label)}</button>`).join("")}</div>
     ${view.talk ? `<form id="say"><input id="line" autocomplete="off" placeholder="对${esc(view.talk.name)}说"><button type="submit">说</button></form>${memories(view.talk)}` : ""}
   </div>`;
   const log = document.querySelector("#log");
@@ -297,12 +311,24 @@ function meter(current: number, max: number): string {
 
 function drawMap(rows: Cell[][]): string {
   return rows
-    .map((row) => row.map((cell) => `<span class="${esc(cell.kind)}" title="${esc(cell.note)}">${esc(cell.ch)}</span>`).join(""))
+    .map((row, y) =>
+      row
+        .map(
+          (cell, x) =>
+            `<span class="${esc(cell.kind)}" title="${esc(cell.note)}" data-mx="${x}" data-my="${y}">${esc(cell.ch)}</span>`,
+        )
+        .join(""),
+    )
     .join("<br>");
 }
 
 function memories(_talk: NonNullable<View["talk"]>): string {
   return "";
+}
+
+function glyphBlock(): string {
+  if (!view) return "";
+  return view.glyphs.map(([ch, name]) => `<div class="row">${esc(ch)}　${esc(name)}</div>`).join("");
 }
 
 function panel(): string {
@@ -319,12 +345,18 @@ function panel(): string {
           line += " ";
           continue;
         }
-        const cls = cell.here ? "here" : cell.seen ? "" : "unseen";
-        line += `<span class="${cls}" data-x="${cell.x}" data-y="${cell.y}">${esc(cell.ch)}</span>`;
+        const cls = [cell.here ? "here" : cell.seen ? "" : "unseen", cell.quest ? "quest" : ""].filter(Boolean).join(" ");
+        line += `<span class="${cls}" data-x="${cell.x}" data-y="${cell.y}" title="${esc(cell.note)}">${esc(cell.ch)}</span>`;
       }
       grid.push(line);
     }
-    return `<div id="atlas">${grid.join("<br>")}</div><div id="atlas-line">${esc(atlasLine || "点一格，看名字和见闻。")}</div>`;
+    const rim = view.atlasRim ?? { n: false, s: false, e: false, w: false, notes: { N: "", S: "", E: "", W: "" } };
+    const bar = (side: "N" | "S" | "E" | "W", hot: boolean, ch: string) =>
+      `<span class="rim${hot ? " quest" : ""}" data-rim="${side}" title="${esc(rim.notes[side])}">${ch}</span>`;
+    const top = `${bar("N", rim.n, "─".repeat(Math.max(1, width + 2)))}`;
+    const framed = grid.map((line) => `${bar("W", rim.w, "│")}${line}${bar("E", rim.e, "│")}`);
+    const bottom = `${bar("S", rim.s, "─".repeat(Math.max(1, width + 2)))}`;
+    return `<div id="atlas">${top}<br>${framed.join("<br>")}<br>${bottom}</div><div id="atlas-line">${esc(atlasLine || "点一格，看名字和见闻。有事的格子是任务色。四边是世界边缘。")}</div>`;
   }
   if (tab === "行囊") {
     if (!view) return "";
@@ -344,12 +376,28 @@ function panel(): string {
     return worn + (rows.join("") || "<div>空的。</div>");
   }
   if (tab === "任务") {
-    const goal = view.goal ? `<div class="row">大事：${esc(view.goal)}</div>` : "";
-    const rows = view.quests.map((quest) => `<div class="row">${esc(quest.line)}</div>`).join("");
-    return goal + (rows || "<div>还没有人拜托你。</div>");
+    const spine = view.quests.filter((quest) => quest.spine);
+    const rest = view.quests.filter((quest) => !quest.spine);
+    const goal = `<div class="row">主线：${esc(view.goal)}</div>${spine.map((quest) => questBlock(quest)).join("")}`;
+    const rows = rest.map((quest) => questBlock(quest)).join("");
+    return goal + (rows || "<div>还没有人拜托别的事。</div>");
+  }
+  if (tab === "帮助") {
+    const ask = view.canAsk
+      ? `<form id="ask"><input id="ask-line" autocomplete="off" placeholder="问怎么玩，或问已经知道的事"><button type="submit">问</button></form>${helpSay ? `<div class="row">${esc(helpSay)}</div>` : ""}`
+      : `<div class="row">没接上模型时，这里只放说明。符号对照如下。</div>`;
+    return `<div class="row">走路：W A S D。走上一个人就能说话。</div>
+      <div class="row">任务页先写要你做什么和进度，底下是对方原话。对话里点「答应」「交差」。</div>
+      <div class="row">主线是一步一步往外走的大事，最后才打倒这片地方最难对付的。可以不接。舆图四边是世界边缘，有事要往那边去时会变成任务色。</div>
+      <div class="row">打架时把鼠标放在按钮上，能看到这一下做什么。</div>
+      <div class="row">存档会自己记下。删档和换档见设置。</div>
+      <button type="button" id="hints-again">再显示新手提示</button>
+      ${ask}
+      <div class="row">字符对照</div>
+      ${glyphBlock()}`;
   }
   if (tab === "图例") {
-    return legend.map(([ch, name]) => `<div class="row">${esc(ch)}　${esc(name)}</div>`).join("") + "<div class=\"row\">走路用 W A S D。输入文字时，这些键只打字。</div>";
+    return glyphBlock() + "<div class=\"row\">走路用 W A S D。输入文字时，这些键只打字。</div>";
   }
   if (tab === "设置") {
     return `${settingsForm()}
@@ -363,6 +411,10 @@ function panel(): string {
       <p id="hint">${esc(note)}</p>`;
   }
   return "<div>W 上，A 左，S 下，D 右。走上一个人就能说话。</div>";
+}
+
+function questBlock(quest: View["quests"][number]): string {
+  return `<div class="row"><div>${esc(quest.status)}　${esc(quest.brief)}</div><div class="say">原话：${esc(quest.say)}</div></div>`;
 }
 
 function settingsForm(): string {
@@ -401,12 +453,29 @@ function bindSettings(): void {
 }
 
 function bindPanel(): void {
+  document.querySelectorAll<HTMLElement>("#map span").forEach((cell) => {
+    const show = () => {
+      const x = Number(cell.dataset.mx);
+      const y = Number(cell.dataset.my);
+      const found = view?.map[y]?.[x];
+      mapLine = found?.note ?? "";
+      const line = document.querySelector("#map-line");
+      if (line) line.textContent = mapLine;
+    };
+    cell.addEventListener("click", show);
+    cell.addEventListener("mouseenter", show);
+  });
   document.querySelectorAll<HTMLElement>("#atlas span").forEach((cell) => {
     const show = () => {
-      const x = Number(cell.dataset.x);
-      const y = Number(cell.dataset.y);
-      const found = view?.atlas.find((item) => item.x === x && item.y === y);
-      atlasLine = found ? `${found.name}　${found.here && !found.sighting ? "你正在这里" : found.sighting || "还没去过"}` : "";
+      const rim = cell.dataset.rim as "N" | "S" | "E" | "W" | undefined;
+      if (rim) {
+        atlasLine = view?.atlasRim?.notes[rim] || "世界边缘，走出去会到另一处。";
+      } else {
+        const x = Number(cell.dataset.x);
+        const y = Number(cell.dataset.y);
+        const found = view?.atlas.find((item) => item.x === x && item.y === y);
+        atlasLine = found?.note || (found ? `${found.name}　${found.here && !found.sighting ? "你正在这里" : found.sighting || "还没去过"}` : "");
+      }
       const line = document.querySelector("#atlas-line");
       if (line) line.textContent = atlasLine;
     };
@@ -437,11 +506,32 @@ function bindPanel(): void {
       });
     });
   });
+  document.querySelector("#hints-again")?.addEventListener("click", () => {
+    void post("/api/act", { action: "hints:reset" }).then((next) => {
+      view = next;
+      render();
+    });
+  });
+  document.querySelector("#ask")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const input = document.querySelector("#ask-line") as HTMLInputElement | null;
+    const question = input?.value ?? "";
+    void fetch("/api/help", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ question }),
+    })
+      .then((response) => response.json())
+      .then((data: { say?: string }) => {
+        helpSay = data.say || "";
+        render();
+      });
+  });
   bindSettings();
   document.querySelector("#export-save")?.addEventListener("click", () => void downloadSave());
   document.querySelector("#again-go")?.addEventListener("click", () => {
     const pitch = (document.querySelector("#again") as HTMLTextAreaElement | null)?.value ?? "";
-    watchGeneration();
+    watchGeneration(false);
     void post("/api/start", { pitch })
       .then((next) => {
         view = next;
